@@ -9,10 +9,11 @@ Guidance for AI coding agents working in **QueryGuard (`langgraph-sql-operator`)
 QueryGuard is an autonomous **Text-to-SQL & Database Action Agent** built with **FastAPI**, **LangGraph**, **LangChain (`langchain-google-genai`)**, **SQLite**, and **React**. Read [`PRD.md`](./PRD.md) before designing or implementing any new feature.
 
 ### Current Implementation Status
-- **Implemented (boilerplate foundation):**
-  - Root tooling: `.gitignore`, `.env.example`, `Makefile`, `README.md`.
-  - Backend (`backend/`): `uv` project pinned to Python `3.12`, `pydantic-settings` config (`app/core/config.py`), FastAPI app factory with CORS (`app/main.py`), `GET /api/health` (`app/api/health.py`), Ruff + Pytest smoke suite.
-  - Frontend (`frontend/`): `yarn` + Vite 6 + React 19 + TypeScript 5.7 (strict) + Tailwind CSS v4 (`@tailwindcss/vite`), ESLint 9 flat config, `/api` dev proxy to `:8000`, minimal `/api/health` status shell (`src/lib/api.ts`, `src/App.tsx`).
+- **Implemented (boilerplate & design system foundation):**
+  - Root tooling & docs: `.gitignore`, `.gitattributes`, `.env.example`, `Makefile`, `README.md`, `DESIGN.md` (locked **Emerald Studio** dual-mode design system), `.graphifyignore`, `skills-lock.json`.
+  - Agent tooling: Hallmark & Graphify installed project-locally in `.agents/` and `.claude/` (plus git `post-commit` / `post-checkout` / `post-merge` / `post-rewrite` hooks for AST graph rebuilds).
+  - Backend (`backend/`): `uv` project pinned to Python `3.12`, `pydantic-settings` config (`app/core/config.py`), FastAPI app factory with CORS (`app/main.py`), `GET /api/health` (`app/api/health.py`), `langgraph`, `langchain-google-genai`, `langgraph-checkpoint-sqlite`, `aiosqlite`, `sse-starlette`, Ruff + Pytest smoke suite.
+  - Frontend (`frontend/`): `yarn` + Vite 6 + React 19 + TypeScript 5.7 (strict) + Tailwind CSS v4 (`@tailwindcss/vite`) with locked Emerald Studio OKLCH tokens (`src/tokens.css`, `src/base.css`, `src/index.css`, Light/Dark `[data-mode="dark"]`), ESLint 9 flat config, `@tanstack/react-query`, `axios`, `@microsoft/fetch-event-source`, `react-router-dom`, `lucide-react`, `react-markdown`, `remark-gfm`, `cnfast`, Vitest + Testing Library dev deps, `/api` dev proxy to `:8000`, and `/api/health` status shell (`src/lib/api.ts`, `src/App.tsx`).
 - **Upcoming milestones (defined in `PRD.md`, not yet implemented):**
   - Mock SQLite database (`data/business.db`) schema & deterministic seed data (`customers`, `products`, `orders`, `order_items`).
   - LangGraph state machine: intent router (`chitchat_or_out_of_scope` vs `database_task`), 4 decoupled database tools (`list_tables`, `get_table_schema`, `execute_read_sql`, `execute_write_sql`), reflection/self-correction loop (`max_retries = 3`), HITL `interrupt_before` gate, and `thread_id` checkpoint persistence.
@@ -26,10 +27,16 @@ QueryGuard is an autonomous **Text-to-SQL & Database Action Agent** built with *
 ```text
 langgraph-sql-operator/
 ├── .env.example                    # Server-side env template (copy to .env locally)
-├── .gitignore                      # Ignores .env, .venv, node_modules, dist, *.db, data/
+├── .gitattributes                  # Registers graphify merge driver for graph.json
+├── .gitignore                      # Ignores .env, .venv, node_modules, dist, *.db, data/, .superpowers/, graphify-out/, .hallmark/
+├── .graphifyignore                 # Excludes .agents/, .claude/, .superpowers/, skills-lock.json from graph indexing
+├── .agents/                        # Project-local Hallmark skill + Graphify rules/workflows (Antigravity)
+├── .claude/                        # Project-local Graphify skill/hooks + Hallmark symlink (Claude Code)
+├── DESIGN.md                       # Locked Emerald Studio design system (Light + Dark, Split SQL Studio)
 ├── Makefile                        # setup, dev-backend, dev-frontend, lint, test
 ├── PRD.md                          # Product Requirements Document (authoritative scope)
-├── README.md                       # Local quickstart
+├── README.md                       # Local quickstart & doc links
+├── skills-lock.json                # Installed skill lockfile
 ├── docs/superpowers/               # Design specs and implementation plans
 ├── backend/
 │   ├── .python-version             # Pins uv runtime to 3.12
@@ -43,6 +50,7 @@ langgraph-sql-operator/
 │       ├── test_config.py
 │       └── test_health.py
 └── frontend/
+    ├── index.html                  # Loads Rethink Sans, Figtree, JetBrains Mono + pre-paint qg-theme-mode script
     ├── package.json                # Yarn scripts: dev, build, lint, typecheck, preview
     ├── yarn.lock
     ├── tsconfig.json               # Project references
@@ -51,7 +59,9 @@ langgraph-sql-operator/
     ├── vite.config.ts              # React + Tailwind v4 + /api -> localhost:8000 proxy
     ├── eslint.config.js            # ESLint 9 flat config
     └── src/
-        ├── index.css               # @import "tailwindcss";
+        ├── tokens.css              # Locked Emerald Studio OKLCH tokens (@theme static + :root + [data-mode="dark"])
+        ├── base.css                # Layered base rules (overflow-x: clip, focus-visible, reduced motion)
+        ├── index.css               # Hallmark stamp + Tailwind v4 + tokens.css + base.css layer(base)
         ├── main.tsx                # React 19 root mount
         ├── vite-env.d.ts           # Vite client types (required for strict CSS imports)
         ├── lib/api.ts              # Typed backend API client
@@ -177,18 +187,22 @@ All future features must preserve these non-negotiable rules from `PRD.md`:
   - For SSE streaming, use `@microsoft/fetch-event-source` (`fetchEventSource`) so `POST` JSON requests work cleanly with `AbortController` `signal` cancellation, explicit `onopen` status validation, `openWhenHidden: true` (to avoid unexpected stream restarts on tab switches), and non-retrying `onerror` handling for fatal errors.
 - **ESLint compliance:** Respect `eslint-plugin-react-hooks` (exhaustive dependencies) and `eslint-plugin-react-refresh` (keep non-component utilities/types out of `.tsx` component files when they trigger fast-refresh warnings).
 
-### Styling & Security (UI)
-- **Tailwind CSS v4:** Use `@import "tailwindcss";` in `src/index.css` and utility classes or `@theme` tokens cleanly; avoid mixing ad-hoc inline styles or separate CSS frameworks.
-- **XSS safety:** Render natural language answers, SQL strings, and SQL result cells through React JSX text escaping (or a sanitized markdown renderer with raw HTML disabled) — never pass model output or database cell values into `dangerouslySetInnerHTML`.
+### Styling, Design System & Security (UI)
+- **Locked design system (`DESIGN.md`):** Follow `DESIGN.md` (Emerald Studio: Split 2-column Data & SQL Studio, dual Light/Dark modes via `[data-mode="dark"]` and `qg-theme-mode` in `localStorage`, `Rethink Sans` / `Figtree` / `JetBrains Mono`).
+- **Tailwind CSS v4 & Hallmark tokens:** Use the semantic tokens exported from `src/tokens.css` (`@theme static`) via utility classes (`bg-paper`, `bg-paper-2`, `text-ink`, `text-accent`, `text-warn`, `text-error`, `border-rule`, `rounded-card`, `rounded-control`, `font-display`, `font-outlier`) instead of hardcoded hex values or stock Tailwind palette colors (`bg-slate-*`, `text-emerald-*`). Keep the Hallmark stamp at the top of `src/index.css` and keep `src/base.css` inside `layer(base)`.
+- **UI quality verification:** When adding or modifying UI pages/components, run Hallmark `node .agents/skills/hallmark/scripts/sloplint.mjs frontend/index.html frontend/src --scope app` and ensure zero `FAIL`/`REFLEX` findings.
+- **XSS safety:** Render natural language answers, SQL strings, and SQL result cells through React JSX text escaping (or `react-markdown` + `remark-gfm` with raw HTML disabled) — never pass model output or database cell values into `dangerouslySetInnerHTML`.
 - **Same-origin dev proxy:** Always call `/api/...` relative paths from the frontend so Vite's proxy (`frontend/vite.config.ts`) routes requests cleanly without hardcoding `http://localhost:8000` in `src/`.
 
 ---
 
 ## 8. Workflow, Verification & Git Hygiene
 
-- **Before writing feature code:** Check `PRD.md` for requirements and follow TDD (write failing test -> verify RED -> implement minimal code -> verify GREEN).
+- **Before writing feature code:** Check `PRD.md` for requirements and `DESIGN.md` for UI structure/tokens, then follow TDD (write failing test -> verify RED -> implement minimal code -> verify GREEN).
 - **Before claiming work is complete:** Always run `make lint && make test` from repo root and observe zero warnings/errors. Never claim tests pass without running them after the final edit.
+- **Documentation sync check before commit:** Before every commit that changes architecture, directory structure, dependencies, API contracts, environment variables, commands, or design tokens, check `AGENTS.md`, `CLAUDE.md`, `README.md`, and `DESIGN.md` and update any outdated sections so documentation stays in sync with the codebase.
+- **Knowledge graph sync:** The git `post-commit` hook rebuilds `graphify-out/` automatically for code commits; run `graphify update .` manually if you need fresh graph context mid-session.
 - **YAGNI & minimal diffs:** Build only what the current task/requirement asks for; avoid speculative abstractions or unrelated refactors.
 - **Git hygiene:**
-  - Never commit `.env`, `.env.*` (except `.env.example`), `*.db`, `data/`, `.venv/`, `node_modules/`, or `frontend/dist/`.
+  - Never commit `.env`, `.env.*` (except `.env.example`), `*.db`, `data/`, `.venv/`, `node_modules/`, `frontend/dist/`, `.superpowers/`, `graphify-out/`, or `.hallmark/`.
   - Use Conventional Commits (`feat(backend): ...`, `feat(frontend): ...`, `fix(...): ...`, `docs: ...`, `chore: ...`).

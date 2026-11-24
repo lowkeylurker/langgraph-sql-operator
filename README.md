@@ -2,7 +2,7 @@
 
 Autonomous Text-to-SQL & Database Action Agent built with **FastAPI**, **LangGraph**, **Google Gemini**, and **React**.
 
-See [PRD.md](./PRD.md) for product requirements.
+See [PRD.md](./PRD.md) for product requirements, [DESIGN.md](./DESIGN.md) for the Emerald Studio UI design system, and [AGENTS.md](./AGENTS.md) for engineering conventions.
 
 ## Prerequisites
 
