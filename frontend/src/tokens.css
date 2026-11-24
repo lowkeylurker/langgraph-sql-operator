@@ -1,0 +1,136 @@
+@theme static {
+  --color-paper: oklch(98.2% 0.005 162);
+  --color-paper-2: oklch(95.8% 0.007 162);
+  --color-paper-3: oklch(92.8% 0.009 162);
+  --color-ink: oklch(18% 0.015 165);
+  --color-ink-2: oklch(34% 0.014 165);
+  --color-muted: oklch(49% 0.014 165);
+  --color-rule: oklch(88% 0.01 162);
+  --color-rule-2: oklch(78% 0.014 162);
+  --color-accent: oklch(46% 0.145 158);
+  --color-accent-soft: oklch(93% 0.035 158);
+  --color-accent-ink: oklch(98.5% 0.004 160);
+  --color-focus: oklch(46% 0.145 158);
+  --color-warn: oklch(54% 0.155 75);
+  --color-warn-soft: oklch(94% 0.045 80);
+  --color-error: oklch(52% 0.19 25);
+  --color-error-soft: oklch(94% 0.04 25);
+  --color-success: oklch(48% 0.14 155);
+  --color-code: oklch(19% 0.014 165);
+  --color-code-text: oklch(93% 0.008 160);
+
+  --font-display: "Rethink Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-body: "Figtree", ui-sans-serif, system-ui, sans-serif;
+  --font-outlier: "JetBrains Mono", ui-monospace, monospace;
+
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-md: 1rem;
+  --text-lg: 1.2rem;
+  --text-xl: 1.44rem;
+  --text-2xl: 1.728rem;
+  --text-3xl: 2.074rem;
+  --text-display-s: 1.44rem;
+  --text-display: 1.728rem;
+  --text-section: 1.2rem;
+  --text-title: 1rem;
+  --text-lead: 1rem;
+
+  --tracking-display: -0.02em;
+  --radius-card: 10px;
+  --radius-control: 8px;
+  --radius-pill: 999px;
+  --shadow-card: 0 1px 2px oklch(18% 0.015 165 / 0.05);
+
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in: cubic-bezier(0.7, 0, 0.84, 0);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+}
+
+:root {
+  color-scheme: light dark;
+  --space-3xs: 2px;
+  --space-2xs: 4px;
+  --space-xs: 8px;
+  --space-sm: 12px;
+  --space-md: 16px;
+  --space-lg: 24px;
+  --space-xl: 40px;
+  --space-2xl: 64px;
+  --space-3xl: 96px;
+  --space-4xl: 144px;
+
+  --dur-micro: 120ms;
+  --dur-short: 220ms;
+  --dur-long: 420ms;
+
+  --container: 1520px;
+  --gutter: 24px;
+  --gap-columns: 24px;
+  --section-gap-s: 120px;
+  --section-gap: 144px;
+  --section-gap-l: 176px;
+
+  --z-base: 1;
+  --z-raised: 10;
+  --z-dropdown: 100;
+  --z-sticky: 200;
+  --z-sticky-nav: 300;
+  --z-modal: 400;
+  --z-toast: 500;
+  --z-tooltip: 600;
+
+  --rule-hair: 1px;
+  --display-weight: 600;
+  --body-weight: 400;
+}
+
+[data-mode="dark"] {
+  --color-paper: oklch(14.5% 0.009 165);
+  --color-paper-2: oklch(18% 0.011 165);
+  --color-paper-3: oklch(21.5% 0.012 165);
+  --color-ink: oklch(94.5% 0.006 160);
+  --color-ink-2: oklch(81% 0.009 162);
+  --color-muted: oklch(64% 0.012 162);
+  --color-rule: oklch(27% 0.012 165);
+  --color-rule-2: oklch(36% 0.015 165);
+  --color-accent: oklch(72% 0.14 158);
+  --color-accent-soft: oklch(25% 0.045 158);
+  --color-accent-ink: oklch(14% 0.02 162);
+  --color-focus: oklch(72% 0.14 158);
+  --color-warn: oklch(78% 0.14 78);
+  --color-warn-soft: oklch(26% 0.045 78);
+  --color-error: oklch(72% 0.16 25);
+  --color-error-soft: oklch(25% 0.045 25);
+  --color-success: oklch(72% 0.14 158);
+  --color-code: oklch(12% 0.008 165);
+  --color-code-text: oklch(93% 0.008 160);
+  --shadow-card: none;
+  --body-weight: 350;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-mode]) {
+    --color-paper: oklch(14.5% 0.009 165);
+    --color-paper-2: oklch(18% 0.011 165);
+    --color-paper-3: oklch(21.5% 0.012 165);
+    --color-ink: oklch(94.5% 0.006 160);
+    --color-ink-2: oklch(81% 0.009 162);
+    --color-muted: oklch(64% 0.012 162);
+    --color-rule: oklch(27% 0.012 165);
+    --color-rule-2: oklch(36% 0.015 165);
+    --color-accent: oklch(72% 0.14 158);
+    --color-accent-soft: oklch(25% 0.045 158);
+    --color-accent-ink: oklch(14% 0.02 162);
+    --color-focus: oklch(72% 0.14 158);
+    --color-warn: oklch(78% 0.14 78);
+    --color-warn-soft: oklch(26% 0.045 78);
+    --color-error: oklch(72% 0.16 25);
+    --color-error-soft: oklch(25% 0.045 25);
+    --color-success: oklch(72% 0.14 158);
+    --color-code: oklch(12% 0.008 165);
+    --color-code-text: oklch(93% 0.008 160);
+    --shadow-card: none;
+    --body-weight: 350;
+  }
+}

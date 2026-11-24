@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { fetchHealth, type HealthStatus } from "./lib/api";
 
 type ConnectionState =
@@ -6,13 +6,33 @@ type ConnectionState =
   | { kind: "connected"; data: HealthStatus }
   | { kind: "error"; message: string };
 
+type ThemeMode = "light" | "dark";
+
+const THEME_STORAGE_KEY = "qg-theme-mode";
+
+function resolveInitialTheme(): ThemeMode {
+  const attr = document.documentElement.dataset.mode;
+  if (attr === "light" || attr === "dark") {
+    return attr;
+  }
+  return window.matchMedia("(prefers-color-scheme: dark)").matches
+    ? "dark"
+    : "light";
+}
+
 export default function App() {
   const [state, setState] = useState<ConnectionState>({ kind: "loading" });
+  const [themeMode, setThemeMode] = useState<ThemeMode>(resolveInitialTheme);
+  const activeRequestRef = useRef<AbortController | null>(null);
 
-  const loadHealth = useCallback(async (signal?: AbortSignal) => {
+  const loadHealth = useCallback(async () => {
+    activeRequestRef.current?.abort();
+    const controller = new AbortController();
+    activeRequestRef.current = controller;
+
     setState({ kind: "loading" });
     try {
-      const data = await fetchHealth(signal);
+      const data = await fetchHealth(controller.signal);
       setState({ kind: "connected", data });
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") {
@@ -25,65 +45,84 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const controller = new AbortController();
-    void loadHealth(controller.signal);
-    return () => controller.abort();
+    void loadHealth();
+    return () => activeRequestRef.current?.abort();
   }, [loadHealth]);
 
+  const toggleTheme = () => {
+    const next: ThemeMode = themeMode === "dark" ? "light" : "dark";
+    document.documentElement.dataset.mode = next;
+    localStorage.setItem(THEME_STORAGE_KEY, next);
+    setThemeMode(next);
+  };
+
   return (
-    <main className="flex min-h-screen items-center justify-center p-6">
-      <section className="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900/80 p-8 shadow-xl">
-        <div className="flex items-center justify-between gap-4">
+    <main className="flex min-h-dvh items-center justify-center bg-paper p-6 text-ink">
+      <section className="w-full max-w-lg rounded-card border border-rule bg-paper-2 p-8 shadow-card">
+        <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
-            <p className="text-xs font-semibold tracking-widest text-emerald-400 uppercase">
+            <p className="font-outlier text-xs text-accent">
               LangGraph SQL Operator
             </p>
-            <h1 className="mt-1 text-2xl font-bold text-white">QueryGuard</h1>
+            <h1 className="mt-1 font-display text-2xl font-semibold text-ink">
+              QueryGuard Studio
+            </h1>
           </div>
-          <button
-            type="button"
-            onClick={() => void loadHealth()}
-            className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-sm font-medium text-slate-200 transition hover:bg-slate-700"
-          >
-            Refresh
-          </button>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={toggleTheme}
+              className="min-h-9 rounded-control border border-rule bg-paper px-3 text-sm font-medium text-ink-2 transition-colors hover:bg-paper-3 active:translate-y-px"
+            >
+              {themeMode === "dark" ? "Light mode" : "Dark mode"}
+            </button>
+            <button
+              type="button"
+              disabled={state.kind === "loading"}
+              onClick={() => void loadHealth()}
+              className="min-h-9 rounded-control border border-accent bg-accent px-3 text-sm font-medium text-accent-ink transition-opacity hover:opacity-90 active:translate-y-px disabled:cursor-not-allowed disabled:opacity-55"
+            >
+              Refresh
+            </button>
+          </div>
         </div>
 
-        <p className="mt-3 text-sm text-slate-400">
-          Boilerplate initialized. Backend connectivity status:
+        <p className="mt-3 text-sm text-muted">
+          Emerald Studio design system locked. Backend connectivity status:
         </p>
 
-        <div className="mt-6 rounded-xl border border-slate-800 bg-slate-950/70 p-4 text-sm">
+        <div className="mt-6 rounded-control border border-rule bg-paper p-4 text-sm text-ink">
           {state.kind === "loading" && (
-            <p className="text-slate-300">Checking /api/health...</p>
+            <p className="text-muted">Checking /api/health…</p>
           )}
 
           {state.kind === "error" && (
             <div className="space-y-1">
-              <p className="font-semibold text-rose-400">Backend Offline</p>
-              <p className="text-slate-400">{state.message}</p>
+              <p className="font-semibold text-error">Backend Offline</p>
+              <p className="text-muted">{state.message}</p>
             </div>
           )}
 
           {state.kind === "connected" && (
-            <dl className="grid grid-cols-2 gap-y-2.5 text-slate-300">
-              <dt className="text-slate-500">Status</dt>
-              <dd className="font-semibold text-emerald-400">
+            <dl className="grid grid-cols-2 gap-y-2.5 text-ink-2">
+              <dt className="text-muted">Status</dt>
+              <dd className="font-semibold text-accent">
                 Connected ({state.data.status})
               </dd>
 
-              <dt className="text-slate-500">Environment</dt>
+              <dt className="text-muted">Environment</dt>
               <dd>{state.data.environment}</dd>
 
-              <dt className="text-slate-500">Gemini Model</dt>
-              <dd className="font-mono text-xs">{state.data.llm_model}</dd>
+              <dt className="text-muted">Gemini Model</dt>
+              <dd className="font-outlier text-xs">{state.data.llm_model}</dd>
 
-              <dt className="text-slate-500">Gemini API Key</dt>
+              <dt className="text-muted">Gemini API Key</dt>
               <dd>
                 {state.data.llm_configured ? "Configured" : "Not configured"}
               </dd>
 
-              <dt className="text-slate-500">LangSmith Tracing</dt>
+              <dt className="text-muted">LangSmith Tracing</dt>
               <dd>{state.data.langsmith_enabled ? "Enabled" : "Disabled"}</dd>
             </dl>
           )}

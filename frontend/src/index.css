@@ -1,1 +1,8 @@
+/* Hallmark · shape: app screen · genre: modern-minimal · theme: custom
+ * paper: oklch(98.2% 0.005 162) · accent: oklch(46% 0.145 158) · display: Rethink Sans · body: Figtree
+ * nav: studio header with thread selector and light/dark toggle · signature: split chat-to-table SQL studio with interactive canvas tabs · states: loading, connected, error · modes: light+dark
+ * axes: light/grotesk-sans/chromatic-emerald · posture: restrained · contrast: pass · v2.0.0 */
+/* Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5 · weakest: R, restrained emerald accent exclusively to primary actions and active indicators */
 @import "tailwindcss";
+@import "./tokens.css";
+@import "./base.css" layer(base);
