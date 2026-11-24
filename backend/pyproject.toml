@@ -1,0 +1,34 @@
+[project]
+name = "queryguard-backend"
+version = "0.1.0"
+description = "QueryGuard autonomous Text-to-SQL and database action backend"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.34.0",
+    "pydantic-settings>=2.7.0",
+    "langchain-google-genai>=2.1.0",
+    "langgraph>=0.3.0",
+    "langsmith>=0.3.0",
+    "langgraph-checkpoint-sqlite>=3.1.3",
+    "aiosqlite>=0.22.1",
+    "sse-starlette>=3.7.1",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "httpx>=0.28.0",
+    "ruff>=0.9.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

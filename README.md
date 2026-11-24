@@ -1,0 +1,37 @@
+# QueryGuard (`langgraph-sql-operator`)
+
+Autonomous Text-to-SQL & Database Action Agent built with **FastAPI**, **LangGraph**, **Google Gemini**, and **React**.
+
+See [PRD.md](./PRD.md) for product requirements.
+
+## Prerequisites
+
+- [uv](https://docs.astral.sh/uv/) (manages Python 3.12 automatically)
+- Node.js 20+ and [Yarn](https://classic.yarnpkg.com/)
+
+## Quickstart
+
+1. Copy the environment template and fill in your server-side keys when ready:
+   ```bash
+   cp .env.example .env
+   ```
+
+2. Install backend and frontend dependencies:
+   ```bash
+   make setup
+   ```
+
+3. Run the backend and frontend in separate terminals:
+   ```bash
+   make dev-backend
+   make dev-frontend
+   ```
+   - Backend API: `http://localhost:8000/api/health`
+   - Frontend UI: `http://localhost:5173` (proxies `/api` to `:8000`)
+
+## Quality Checks
+
+```bash
+make lint
+make test
+```
