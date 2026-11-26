@@ -1,8 +1,14 @@
-.PHONY: setup dev-backend dev-frontend lint test
+.PHONY: setup seed seed-reset dev-backend dev-frontend lint test
 
 setup:
 	cd backend && uv sync
 	cd frontend && yarn install
+
+seed:
+	cd backend && uv run python -m app.db.seed
+
+seed-reset:
+	cd backend && uv run python -m app.db.seed --reset
 
 dev-backend:
 	cd backend && uv run uvicorn app.main:app --reload --host 0.0.0.0 --port 8000

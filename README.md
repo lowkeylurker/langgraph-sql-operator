@@ -16,10 +16,12 @@ See [PRD.md](./PRD.md) for product requirements, [DESIGN.md](./DESIGN.md) for th
    cp .env.example .env
    ```
 
-2. Install backend and frontend dependencies:
+2. Install backend and frontend dependencies and initialize the mock SQLite database:
    ```bash
    make setup
+   make seed
    ```
+   (Use `make seed-reset` to drop and re-seed `data/business.db` cleanly.)
 
 3. Run the backend and frontend in separate terminals:
    ```bash

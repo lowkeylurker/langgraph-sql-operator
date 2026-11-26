@@ -9,13 +9,12 @@ Guidance for AI coding agents working in **QueryGuard (`langgraph-sql-operator`)
 QueryGuard is an autonomous **Text-to-SQL & Database Action Agent** built with **FastAPI**, **LangGraph**, **LangChain (`langchain-google-genai`)**, **SQLite**, and **React**. Read [`PRD.md`](./PRD.md) before designing or implementing any new feature.
 
 ### Current Implementation Status
-- **Implemented (boilerplate & design system foundation):**
+- **Implemented:**
   - Root tooling & docs: `.gitignore`, `.gitattributes`, `.env.example`, `Makefile`, `README.md`, `DESIGN.md` (locked **Emerald Studio** dual-mode design system), `.graphifyignore`, `skills-lock.json`.
   - Agent tooling: Hallmark & Graphify installed project-locally in `.agents/` and `.claude/` (plus git `post-commit` / `post-checkout` / `post-merge` / `post-rewrite` hooks for AST graph rebuilds).
-  - Backend (`backend/`): `uv` project pinned to Python `3.12`, `pydantic-settings` config (`app/core/config.py`), FastAPI app factory with CORS (`app/main.py`), `GET /api/health` (`app/api/health.py`), `langgraph`, `langchain-google-genai`, `langgraph-checkpoint-sqlite`, `aiosqlite`, `sse-starlette`, Ruff + Pytest smoke suite.
+  - Backend (`backend/`): `uv` project pinned to Python `3.12`, `pydantic-settings` config (`app/core/config.py`), FastAPI app factory with CORS (`app/main.py`), `GET /api/health` (`app/api/health.py`), SQLite mock database & schema/seed helpers (`app/db/connection.py`, `app/db/schema.py`, `app/db/seed.py` -> `data/business.db`), `langgraph`, `langchain-google-genai`, `langgraph-checkpoint-sqlite`, `aiosqlite`, `sse-starlette`, Ruff + Pytest suite.
   - Frontend (`frontend/`): `yarn` + Vite 6 + React 19 + TypeScript 5.7 (strict) + Tailwind CSS v4 (`@tailwindcss/vite`) with locked Emerald Studio OKLCH tokens (`src/tokens.css`, `src/base.css`, `src/index.css`, Light/Dark `[data-mode="dark"]`), ESLint 9 flat config, `@tanstack/react-query`, `axios`, `@microsoft/fetch-event-source`, `react-router-dom`, `lucide-react`, `react-markdown`, `remark-gfm`, `cnfast`, Vitest + Testing Library dev deps, `/api` dev proxy to `:8000`, and `/api/health` status shell (`src/lib/api.ts`, `src/App.tsx`).
 - **Upcoming milestones (defined in `PRD.md`, not yet implemented):**
-  - Mock SQLite database (`data/business.db`) schema & deterministic seed data (`customers`, `products`, `orders`, `order_items`).
   - LangGraph state machine: intent router (`chitchat_or_out_of_scope` vs `database_task`), 4 decoupled database tools (`list_tables`, `get_table_schema`, `execute_read_sql`, `execute_write_sql`), reflection/self-correction loop (`max_retries = 3`), HITL `interrupt_before` gate, and `thread_id` checkpoint persistence.
   - Real-time SSE streaming endpoints and HITL resume endpoints (Approve / Reject / Edit & Approve).
   - Full conversational UI: live thinking steps, structured HTML data table rendering, Approval Card, and multi-turn `thread_id` session persistence.
@@ -33,7 +32,7 @@ langgraph-sql-operator/
 ├── .agents/                        # Project-local Hallmark skill + Graphify rules/workflows (Antigravity)
 ├── .claude/                        # Project-local Graphify skill/hooks + Hallmark symlink (Claude Code)
 ├── DESIGN.md                       # Locked Emerald Studio design system (Light + Dark, Split SQL Studio)
-├── Makefile                        # setup, dev-backend, dev-frontend, lint, test
+├── Makefile                        # setup, seed, seed-reset, dev-backend, dev-frontend, lint, test
 ├── PRD.md                          # Product Requirements Document (authoritative scope)
 ├── README.md                       # Local quickstart & doc links
 ├── skills-lock.json                # Installed skill lockfile
@@ -45,9 +44,11 @@ langgraph-sql-operator/
 │   ├── app/
 │   │   ├── main.py                 # create_app() factory & ASGI entrypoint
 │   │   ├── core/config.py          # ROOT_DIR, Settings(BaseSettings), get_settings()
+│   │   ├── db/                     # SQLite URI read-only/read-write connections, schema inspection, deterministic seed
 │   │   └── api/health.py           # HealthResponse & GET /api/health
 │   └── tests/
 │       ├── test_config.py
+│       ├── test_db.py
 │       └── test_health.py
 └── frontend/
     ├── index.html                  # Loads Rethink Sans, Figtree, JetBrains Mono + pre-paint qg-theme-mode script
@@ -87,6 +88,7 @@ langgraph-sql-operator/
 
 Run from repository root:
 - `make setup` — install backend (`uv sync`) and frontend (`yarn install`) dependencies.
+- `make seed` — initialize and seed `data/business.db` idempotently (`make seed-reset` drops and re-seeds).
 - `make dev-backend` — run FastAPI dev server on `http://0.0.0.0:8000` (`--reload`).
 - `make dev-frontend` — run Vite dev server on `http://localhost:5173` (proxies `/api` to `:8000`).
 - `make lint` — run `ruff check .`, `ruff format --check .`, `yarn typecheck`, and `yarn lint`.
