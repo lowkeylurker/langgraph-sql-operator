@@ -1,133 +1,118 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { fetchHealth, type HealthStatus } from "./lib/api";
-
-type ConnectionState =
-  | { kind: "loading" }
-  | { kind: "connected"; data: HealthStatus }
-  | { kind: "error"; message: string };
-
-type ThemeMode = "light" | "dark";
-
-const THEME_STORAGE_KEY = "qg-theme-mode";
-
-function resolveInitialTheme(): ThemeMode {
-  const attr = document.documentElement.dataset.mode;
-  if (attr === "light" || attr === "dark") {
-    return attr;
-  }
-  return window.matchMedia("(prefers-color-scheme: dark)").matches
-    ? "dark"
-    : "light";
-}
+import { useEffect, useMemo, useState } from "react";
+import { ChatPane } from "./components/ChatPane";
+import { StudioCanvas } from "./components/StudioCanvas";
+import { StudioHeader, type HealthCheckState } from "./components/StudioHeader";
+import { useAgentStream } from "./hooks/useAgentStream";
+import { useThemeMode } from "./hooks/useThemeMode";
+import { useThreadSession } from "./hooks/useThreadSession";
+import { fetchHealth, getFallbackSchemaCatalog } from "./lib/api";
+import { createAgentTransport } from "./lib/transport";
+import type { ChatMessage, SchemaTable, StudioTab, TransportMode } from "./lib/types";
 
 export default function App() {
-  const [state, setState] = useState<ConnectionState>({ kind: "loading" });
-  const [themeMode, setThemeMode] = useState<ThemeMode>(resolveInitialTheme);
-  const activeRequestRef = useRef<AbortController | null>(null);
+  const { themeMode, toggleTheme } = useThemeMode();
+  const { threads, activeThread, selectThread, startNewThread, updateThread } = useThreadSession();
 
-  const loadHealth = useCallback(async () => {
-    activeRequestRef.current?.abort();
+  const [transportMode, setTransportMode] = useState<TransportMode>("demo");
+  const [activeTab, setActiveTab] = useState<StudioTab>("data");
+  const [health, setHealth] = useState<HealthCheckState>({ kind: "loading" });
+  const [schemaTables, setSchemaTables] = useState<SchemaTable[]>(getFallbackSchemaCatalog);
+
+  const transport = useMemo(() => createAgentTransport(transportMode), [transportMode]);
+
+  useEffect(() => {
     const controller = new AbortController();
-    activeRequestRef.current = controller;
+    fetchHealth(controller.signal)
+      .then((data) => setHealth({ kind: "connected", data }))
+      .catch((error: unknown) => {
+        if (error instanceof DOMException && error.name === "AbortError") {
+          return;
+        }
+        const message = error instanceof Error ? error.message : "Unable to reach backend";
+        setHealth({ kind: "error", message });
+      });
 
-    setState({ kind: "loading" });
-    try {
-      const data = await fetchHealth(controller.signal);
-      setState({ kind: "connected", data });
-    } catch (error) {
-      if (error instanceof DOMException && error.name === "AbortError") {
-        return;
-      }
-      const message =
-        error instanceof Error ? error.message : "Unable to reach backend";
-      setState({ kind: "error", message });
-    }
+    return () => controller.abort();
   }, []);
 
   useEffect(() => {
-    void loadHealth();
-    return () => activeRequestRef.current?.abort();
-  }, [loadHealth]);
+    if (transportMode !== "live") {
+      setSchemaTables(getFallbackSchemaCatalog());
+      return;
+    }
 
-  const toggleTheme = () => {
-    const next: ThemeMode = themeMode === "dark" ? "light" : "dark";
-    document.documentElement.dataset.mode = next;
-    localStorage.setItem(THEME_STORAGE_KEY, next);
-    setThemeMode(next);
+    const controller = new AbortController();
+    transport
+      .getSchemaCatalog(controller.signal)
+      .then((tables) => {
+        if (tables.length > 0) {
+          setSchemaTables(tables);
+        }
+      })
+      .catch((error: unknown) => {
+        if (error instanceof DOMException && error.name === "AbortError") {
+          return;
+        }
+        setSchemaTables(getFallbackSchemaCatalog());
+      });
+
+    return () => controller.abort();
+  }, [transport, transportMode]);
+
+  const { runState, sendPrompt, resolveInterrupt, cancelStream } = useAgentStream({
+    activeThread,
+    transport,
+    updateThread,
+    onResultReceived: () => setActiveTab("data"),
+    onSqlGenerated: () => setActiveTab((prev) => (prev === "schema" ? "sql" : prev)),
+  });
+
+  const handleInspectResult = (message: ChatMessage) => {
+    if (!message.result) {
+      return;
+    }
+    updateThread(activeThread.threadId, (prev) => ({
+      ...prev,
+      activeResult: message.result ?? prev.activeResult,
+      activeSql: message.sqlMeta ?? prev.activeSql,
+      traceSteps: message.steps ?? prev.traceSteps,
+    }));
+    setActiveTab("data");
   };
 
   return (
-    <main className="flex min-h-dvh items-center justify-center bg-paper p-6 text-ink">
-      <section className="w-full max-w-lg rounded-card border border-rule bg-paper-2 p-8 shadow-card">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <p className="font-outlier text-xs text-accent">
-              LangGraph SQL Operator
-            </p>
-            <h1 className="mt-1 font-display text-2xl font-semibold text-ink">
-              QueryGuard Studio
-            </h1>
-          </div>
+    <div className="flex min-h-dvh flex-col bg-paper text-ink lg:h-dvh lg:overflow-hidden">
+      <StudioHeader
+        threads={threads}
+        activeThreadId={activeThread.threadId}
+        onSelectThread={selectThread}
+        onNewThread={startNewThread}
+        themeMode={themeMode}
+        onToggleTheme={toggleTheme}
+        transportMode={transportMode}
+        onChangeTransport={setTransportMode}
+        health={health}
+      />
 
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={toggleTheme}
-              className="min-h-9 rounded-control border border-rule bg-paper px-3 text-sm font-medium text-ink-2 transition-colors hover:bg-paper-3 active:translate-y-px"
-            >
-              {themeMode === "dark" ? "Light mode" : "Dark mode"}
-            </button>
-            <button
-              type="button"
-              disabled={state.kind === "loading"}
-              onClick={() => void loadHealth()}
-              className="min-h-9 rounded-control border border-accent bg-accent px-3 text-sm font-medium text-accent-ink transition-opacity hover:opacity-90 active:translate-y-px disabled:cursor-not-allowed disabled:opacity-55"
-            >
-              Refresh
-            </button>
-          </div>
-        </div>
+      <main className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[minmax(360px,40%)_1fr]">
+        <ChatPane
+          messages={activeThread.messages}
+          runState={runState}
+          onSendPrompt={(prompt) => void sendPrompt(prompt)}
+          onCancelStream={cancelStream}
+          onHitlDecision={(interruptId, decision) => void resolveInterrupt(interruptId, decision)}
+          onInspectResult={handleInspectResult}
+        />
 
-        <p className="mt-3 text-sm text-muted">
-          Emerald Studio design system locked. Backend connectivity status:
-        </p>
-
-        <div className="mt-6 rounded-control border border-rule bg-paper p-4 text-sm text-ink">
-          {state.kind === "loading" && (
-            <p className="text-muted">Checking /api/health…</p>
-          )}
-
-          {state.kind === "error" && (
-            <div className="space-y-1">
-              <p className="font-semibold text-error">Backend Offline</p>
-              <p className="text-muted">{state.message}</p>
-            </div>
-          )}
-
-          {state.kind === "connected" && (
-            <dl className="grid grid-cols-2 gap-y-2.5 text-ink-2">
-              <dt className="text-muted">Status</dt>
-              <dd className="font-semibold text-accent">
-                Connected ({state.data.status})
-              </dd>
-
-              <dt className="text-muted">Environment</dt>
-              <dd>{state.data.environment}</dd>
-
-              <dt className="text-muted">Gemini Model</dt>
-              <dd className="font-outlier text-xs">{state.data.llm_model}</dd>
-
-              <dt className="text-muted">Gemini API Key</dt>
-              <dd>
-                {state.data.llm_configured ? "Configured" : "Not configured"}
-              </dd>
-
-              <dt className="text-muted">LangSmith Tracing</dt>
-              <dd>{state.data.langsmith_enabled ? "Enabled" : "Disabled"}</dd>
-            </dl>
-          )}
-        </div>
-      </section>
-    </main>
+        <StudioCanvas
+          activeTab={activeTab}
+          onTabChange={setActiveTab}
+          activeResult={activeThread.activeResult}
+          activeSql={activeThread.activeSql}
+          traceSteps={activeThread.traceSteps}
+          schemaTables={schemaTables}
+        />
+      </main>
+    </div>
   );
 }

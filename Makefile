@@ -22,4 +22,4 @@ lint:
 
 test:
 	cd backend && uv run pytest -v
-	cd frontend && yarn build
+	cd frontend && yarn test && yarn build
