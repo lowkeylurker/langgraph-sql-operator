@@ -1,0 +1,349 @@
+import json
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.runnables import RunnableLambda
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+from app.agent.graph import build_agent_graph
+from app.agent.state import RouteDecision
+from app.db.executor import execute_read_query
+from app.db.seed import seed_database
+
+
+class ScriptedChatModel(BaseChatModel):
+    """Deterministic test chat model supporting structured output and bound tools."""
+
+    route_fn: Callable[[list[BaseMessage]], RouteDecision]
+    reply_fn: Callable[[list[BaseMessage]], AIMessage]
+
+    @property
+    def _llm_type(self) -> str:
+        return "scripted-test-chat"
+
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        ai_msg = self.reply_fn(messages)
+        return ChatResult(generations=[ChatGeneration(message=ai_msg)])
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> "ScriptedChatModel":
+        return self
+
+    def with_structured_output(self, schema: Any, **kwargs: Any) -> Any:
+        return RunnableLambda(lambda msgs: self.route_fn(msgs))
+
+
+@pytest.mark.anyio
+async def test_chitchat_route_skips_database_tools(tmp_path: Path):
+    db_path = tmp_path / "business.db"
+    cp_path = tmp_path / "checkpoints.db"
+    seed_database(db_path)
+
+    llm = ScriptedChatModel(
+        route_fn=lambda _: RouteDecision(
+            intent="chitchat_or_out_of_scope",
+            reason="Greeting message.",
+        ),
+        reply_fn=lambda _: AIMessage(content="Hello! Ask me about orders or customers."),
+    )
+
+    async with AsyncSqliteSaver.from_conn_string(str(cp_path)) as cp:
+        graph = build_agent_graph(llm, db_path, cp)
+        config = {"configurable": {"thread_id": "thr_chat"}}
+        result = await graph.ainvoke(
+            {"messages": [{"role": "user", "content": "Hi there!"}]},
+            config,
+        )
+
+    assert result["intent"] == "chitchat_or_out_of_scope"
+    assert result["messages"][-1].content == "Hello! Ask me about orders or customers."
+    assert result["last_sql"] is None
+
+
+@pytest.mark.anyio
+async def test_tc02_self_correction_recovers_and_enforces_max_retries(tmp_path: Path):
+    db_path = tmp_path / "business.db"
+    cp_path = tmp_path / "checkpoints.db"
+    seed_database(db_path)
+
+    step_counter = {"n": 0}
+
+    def scripted_reply(messages: list[BaseMessage]) -> AIMessage:
+        step_counter["n"] += 1
+        turn = step_counter["n"]
+        if turn == 1:
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_read_1",
+                        "name": "execute_read_sql",
+                        "args": {
+                            "sql": "SELECT status, SUM(total_amt) FROM orders GROUP BY status"
+                        },
+                    }
+                ],
+            )
+        if turn == 2:
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_schema_1",
+                        "name": "get_table_schema",
+                        "args": {"table_names": ["orders"]},
+                    }
+                ],
+            )
+        if turn == 3:
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_read_2",
+                        "name": "execute_read_sql",
+                        "args": {
+                            "sql": (
+                                "SELECT ord_st_cd, COUNT(*) AS cnt, SUM(total_amt) AS revenue "
+                                "FROM orders GROUP BY ord_st_cd ORDER BY revenue DESC;"
+                            )
+                        },
+                    }
+                ],
+            )
+        return AIMessage(content="Revenue grouped by ord_st_cd is ready.")
+
+    llm = ScriptedChatModel(
+        route_fn=lambda _: RouteDecision(intent="database_task", reason="Revenue query."),
+        reply_fn=scripted_reply,
+    )
+
+    async with AsyncSqliteSaver.from_conn_string(str(cp_path)) as cp:
+        graph = build_agent_graph(llm, db_path, cp, max_retries=3)
+        config = {"configurable": {"thread_id": "thr_tc02"}}
+        result = await graph.ainvoke(
+            {"messages": [{"role": "user", "content": "Revenue by order status?"}]},
+            config,
+        )
+
+    assert result["retry_count"] == 1
+    assert result["last_sql_status"] == "executed"
+    assert result["last_result"]["rowCount"] == 4
+    assert "Revenue grouped by ord_st_cd" in result["messages"][-1].content
+
+    # Now verify hard stop at max_retries=3
+    fail_counter = {"n": 0}
+
+    def always_bad_sql(_: list[BaseMessage]) -> AIMessage:
+        fail_counter["n"] += 1
+        return AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "id": f"call_bad_{fail_counter['n']}",
+                    "name": "execute_read_sql",
+                    "args": {"sql": "SELECT nonexistent_col FROM orders"},
+                }
+            ],
+        )
+
+    bad_llm = ScriptedChatModel(
+        route_fn=lambda _: RouteDecision(intent="database_task", reason="Query."),
+        reply_fn=always_bad_sql,
+    )
+    async with AsyncSqliteSaver.from_conn_string(str(cp_path)) as cp:
+        bad_graph = build_agent_graph(bad_llm, db_path, cp, max_retries=3)
+        exhausted = await bad_graph.ainvoke(
+            {"messages": [{"role": "user", "content": "Show nonexistent column"}]},
+            {"configurable": {"thread_id": "thr_cap"}},
+        )
+
+    assert exhausted["retry_count"] == 3
+    assert fail_counter["n"] == 3
+    assert "3 attempts" in exhausted["messages"][-1].content
+
+
+@pytest.mark.anyio
+async def test_hitl_interrupt_supports_approve_edit_and_reject_with_persistence(tmp_path: Path):
+    db_path = tmp_path / "business.db"
+    cp_path = tmp_path / "checkpoints.db"
+    seed_database(db_path)
+
+    def write_reply(messages: list[BaseMessage]) -> AIMessage:
+        last = messages[-1]
+        if last.type == "tool":
+            if "REJECTED_BY_USER" in str(last.content):
+                return AIMessage(content="Understood. The write operation was aborted safely.")
+            data = json.loads(str(last.content))
+            return AIMessage(content=f"Done. Rows affected: {data['rows_affected']}.")
+        return AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "id": "call_write_102",
+                    "name": "execute_write_sql",
+                    "args": {
+                        "sql": "UPDATE orders SET ord_st_cd = 'CANCELLED' WHERE ord_id = 102;"
+                    },
+                }
+            ],
+        )
+
+    llm = ScriptedChatModel(
+        route_fn=lambda _: RouteDecision(intent="database_task", reason="Update order."),
+        reply_fn=write_reply,
+    )
+
+    async with AsyncSqliteSaver.from_conn_string(str(cp_path)) as cp:
+        graph = build_agent_graph(llm, db_path, cp)
+
+        # Branch A: Approve (TC-03)
+        cfg_approve = {"configurable": {"thread_id": "thr_approve"}}
+        await graph.ainvoke(
+            {"messages": [{"role": "user", "content": "Cancel order #102"}]},
+            cfg_approve,
+        )
+        snap = await graph.aget_state(cfg_approve)
+        assert snap.next == ("write_tools",)
+
+        resumed = await graph.ainvoke(None, cfg_approve)
+        assert "Rows affected: 1" in resumed["messages"][-1].content
+        row = execute_read_query(db_path, "SELECT ord_st_cd FROM orders WHERE ord_id = 102").rows[0]
+        assert row["ord_st_cd"] == "CANCELLED"
+
+        # Branch B: Reject (TC-04) leaves DB untouched
+        cfg_reject = {"configurable": {"thread_id": "thr_reject"}}
+        await graph.ainvoke(
+            {"messages": [{"role": "user", "content": "Delete customer 5 orders"}]},
+            cfg_reject,
+        )
+        snap_rej = await graph.aget_state(cfg_reject)
+        assert snap_rej.next == ("write_tools",)
+        pending_ai = snap_rej.values["messages"][-1]
+        tc_id = pending_ai.tool_calls[0]["id"]
+
+        await graph.aupdate_state(
+            cfg_reject,
+            {
+                "messages": [
+                    ToolMessage(
+                        tool_call_id=tc_id,
+                        name="execute_write_sql",
+                        content="REJECTED_BY_USER: Operator aborted write operation.",
+                    )
+                ],
+                "last_sql_status": "aborted",
+                "last_error": None,
+            },
+            as_node="write_tools",
+        )
+        aborted = await graph.ainvoke(None, cfg_reject)
+        assert "aborted" in aborted["messages"][-1].content.lower()
+        check_103 = execute_read_query(
+            db_path, "SELECT ord_st_cd FROM orders WHERE ord_id = 103"
+        ).rows[0]
+        assert check_103["ord_st_cd"] == "DELIVERED"
+
+        # Branch C: Edit & Approve updates tool call SQL before execution
+        cfg_edit = {"configurable": {"thread_id": "thr_edit"}}
+        await graph.ainvoke(
+            {"messages": [{"role": "user", "content": "Update order #104"}]},
+            cfg_edit,
+        )
+        snap_edit = await graph.aget_state(cfg_edit)
+        assert snap_edit.next == ("write_tools",)
+        pending_edit_ai = snap_edit.values["messages"][-1]
+        edited_sql = "UPDATE orders SET ord_st_cd = 'DELIVERED' WHERE ord_id = 104;"
+        updated_ai = pending_edit_ai.model_copy(
+            update={
+                "tool_calls": [
+                    {
+                        "id": pending_edit_ai.tool_calls[0]["id"],
+                        "name": "execute_write_sql",
+                        "args": {"sql": edited_sql},
+                    }
+                ]
+            }
+        )
+        await graph.aupdate_state(
+            cfg_edit,
+            {
+                "messages": [updated_ai],
+                "last_sql": edited_sql,
+                "last_sql_kind": "write",
+                "last_sql_status": "pending",
+            },
+        )
+        edited_res = await graph.ainvoke(None, cfg_edit)
+        assert "Rows affected: 1" in edited_res["messages"][-1].content
+        check_104 = execute_read_query(
+            db_path, "SELECT ord_st_cd FROM orders WHERE ord_id = 104"
+        ).rows[0]
+        assert check_104["ord_st_cd"] == "DELIVERED"
+
+
+@pytest.mark.anyio
+async def test_mixed_read_write_tool_batch_blocked_without_bypassing_hitl(tmp_path: Path):
+    db_path = tmp_path / "business.db"
+    cp_path = tmp_path / "checkpoints.db"
+    seed_database(db_path)
+
+    turn_counter = {"n": 0}
+
+    def mixed_then_solo_reply(_: list[BaseMessage]) -> AIMessage:
+        turn_counter["n"] += 1
+        if turn_counter["n"] == 1:
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {"id": "call_list", "name": "list_tables", "args": {}},
+                    {
+                        "id": "call_write",
+                        "name": "execute_write_sql",
+                        "args": {
+                            "sql": "UPDATE orders SET ord_st_cd = 'CANCELLED' WHERE ord_id = 102;"
+                        },
+                    },
+                ],
+            )
+        return AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "id": "call_write_solo",
+                    "name": "execute_write_sql",
+                    "args": {
+                        "sql": "UPDATE orders SET ord_st_cd = 'CANCELLED' WHERE ord_id = 102;"
+                    },
+                }
+            ],
+        )
+
+    llm = ScriptedChatModel(
+        route_fn=lambda _: RouteDecision(intent="database_task", reason="Cancel order."),
+        reply_fn=mixed_then_solo_reply,
+    )
+
+    async with AsyncSqliteSaver.from_conn_string(str(cp_path)) as cp:
+        graph = build_agent_graph(llm, db_path, cp)
+        cfg = {"configurable": {"thread_id": "thr_mixed"}}
+        await graph.ainvoke(
+            {"messages": [{"role": "user", "content": "Cancel order #102"}]},
+            cfg,
+        )
+        snap = await graph.aget_state(cfg)
+        assert snap.next == ("write_tools",)
+        assert any("TOOL_ROUTING_ERROR" in str(msg.content) for msg in snap.values["messages"])
+
+    row = execute_read_query(db_path, "SELECT ord_st_cd FROM orders WHERE ord_id = 102").rows[0]
+    assert row["ord_st_cd"] == "PENDING"
