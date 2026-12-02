@@ -4,7 +4,9 @@ from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
+from langchain_core.tools import BaseTool, ToolException
 from langgraph.graph import END
+from pydantic import ValidationError
 
 from app.agent.prompts import (
     CHITCHAT_SYSTEM_PROMPT,
@@ -13,6 +15,35 @@ from app.agent.prompts import (
 )
 from app.agent.state import AgentState, RouteDecision, extract_text_content
 from app.agent.tools import DbToolBundle, run_read_sql_detailed, run_write_sql_detailed
+
+
+def _normalize_tool_args(raw_args: Any) -> dict[str, Any] | None:
+    if raw_args is None:
+        return {}
+    if isinstance(raw_args, dict):
+        return raw_args
+    return None
+
+
+def _extract_sql_arg(tool_call: dict[str, Any]) -> str:
+    args = _normalize_tool_args(tool_call.get("args"))
+    if args is None:
+        return ""
+    sql = args.get("sql", "")
+    return "" if sql is None else str(sql)
+
+
+def _invoke_tool_safely(tool: BaseTool, name: str, raw_args: Any) -> str:
+    args = _normalize_tool_args(raw_args)
+    if args is None:
+        return (
+            f"TOOL_ARGS_ERROR: Invalid arguments for '{name}': "
+            f"expected an object, got {type(raw_args).__name__}."
+        )
+    try:
+        return str(tool.invoke(args))
+    except (ValidationError, ToolException, TypeError, ValueError) as exc:
+        return f"TOOL_ARGS_ERROR: Invalid arguments for '{name}': {exc}"
 
 
 def create_graph_nodes(
@@ -62,11 +93,11 @@ def create_graph_nodes(
         updates: dict[str, Any] = {"messages": [ai_msg]}
         for tc in tool_calls:
             if tc["name"] == "execute_read_sql":
-                updates["last_sql"] = str(tc.get("args", {}).get("sql", ""))
+                updates["last_sql"] = _extract_sql_arg(tc)
                 updates["last_sql_kind"] = "read"
                 updates["last_sql_status"] = "pending"
             elif tc["name"] == "execute_write_sql":
-                updates["last_sql"] = str(tc.get("args", {}).get("sql", ""))
+                updates["last_sql"] = _extract_sql_arg(tc)
                 updates["last_sql_kind"] = "write"
                 updates["last_sql_status"] = "pending"
         return updates
@@ -77,18 +108,20 @@ def create_graph_nodes(
 
         # Guard against mixed read+write tool batches bypassing write_tools interrupt.
         if any(tc["name"] == "execute_write_sql" for tc in tool_calls):
+            err_msg = "execute_write_sql must be invoked alone without read tools in the same turn."
             error_msgs = [
                 ToolMessage(
                     tool_call_id=tc["id"],
                     name=tc["name"],
-                    content=(
-                        "TOOL_ROUTING_ERROR: execute_write_sql must be invoked alone "
-                        "without read tools in the same turn."
-                    ),
+                    content=f"TOOL_ROUTING_ERROR: {err_msg}",
                 )
                 for tc in tool_calls
             ]
-            return {"messages": error_msgs}
+            return {
+                "messages": error_msgs,
+                "last_sql_status": "error",
+                "last_error": err_msg,
+            }
 
         retry_count = state.get("retry_count", 0)
         last_sql = state.get("last_sql")
@@ -100,15 +133,25 @@ def create_graph_nodes(
 
         for tc in tool_calls:
             name = tc["name"]
-            args = tc.get("args", {})
+            raw_args = tc.get("args")
             tc_id = tc["id"]
 
             if name == "list_tables":
-                obs = await asyncio.to_thread(tools.list_tables.invoke, {})
+                obs = await asyncio.to_thread(
+                    _invoke_tool_safely,
+                    tools.list_tables,
+                    name,
+                    raw_args,
+                )
             elif name == "get_table_schema":
-                obs = await asyncio.to_thread(tools.get_table_schema.invoke, args)
+                obs = await asyncio.to_thread(
+                    _invoke_tool_safely,
+                    tools.get_table_schema,
+                    name,
+                    raw_args,
+                )
             elif name == "execute_read_sql":
-                sql_text = str(args.get("sql", ""))
+                sql_text = _extract_sql_arg(tc)
                 obs, ui_res, err = await asyncio.to_thread(
                     run_read_sql_detailed,
                     db_path,
@@ -158,7 +201,7 @@ def create_graph_nodes(
                 )
                 continue
 
-            sql_text = str(tc.get("args", {}).get("sql", ""))
+            sql_text = _extract_sql_arg(tc)
             obs, err = await asyncio.to_thread(run_write_sql_detailed, db_path, sql_text)
             last_sql = sql_text
             if err is not None:

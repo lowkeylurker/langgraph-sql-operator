@@ -186,14 +186,23 @@ async def test_hitl_interrupt_supports_approve_edit_and_reject_with_persistence(
                 return AIMessage(content="Understood. The write operation was aborted safely.")
             data = json.loads(str(last.content))
             return AIMessage(content=f"Done. Rows affected: {data['rows_affected']}.")
+        user_text = str(messages[0].content)
+        if "#103" in user_text:
+            target_id = 103
+        elif "#104" in user_text:
+            target_id = 104
+        else:
+            target_id = 102
         return AIMessage(
             content="",
             tool_calls=[
                 {
-                    "id": "call_write_102",
+                    "id": f"call_write_{target_id}",
                     "name": "execute_write_sql",
                     "args": {
-                        "sql": "UPDATE orders SET ord_st_cd = 'CANCELLED' WHERE ord_id = 102;"
+                        "sql": (
+                            f"UPDATE orders SET ord_st_cd = 'CANCELLED' WHERE ord_id = {target_id};"
+                        )
                     },
                 }
             ],
@@ -224,7 +233,7 @@ async def test_hitl_interrupt_supports_approve_edit_and_reject_with_persistence(
         # Branch B: Reject (TC-04) leaves DB untouched
         cfg_reject = {"configurable": {"thread_id": "thr_reject"}}
         await graph.ainvoke(
-            {"messages": [{"role": "user", "content": "Delete customer 5 orders"}]},
+            {"messages": [{"role": "user", "content": "Cancel order #103"}]},
             cfg_reject,
         )
         snap_rej = await graph.aget_state(cfg_reject)
@@ -249,6 +258,7 @@ async def test_hitl_interrupt_supports_approve_edit_and_reject_with_persistence(
         )
         aborted = await graph.ainvoke(None, cfg_reject)
         assert "aborted" in aborted["messages"][-1].content.lower()
+        assert aborted["last_sql_status"] == "aborted"
         check_103 = execute_read_query(
             db_path, "SELECT ord_st_cd FROM orders WHERE ord_id = 103"
         ).rows[0]
@@ -345,5 +355,76 @@ async def test_mixed_read_write_tool_batch_blocked_without_bypassing_hitl(tmp_pa
         assert snap.next == ("write_tools",)
         assert any("TOOL_ROUTING_ERROR" in str(msg.content) for msg in snap.values["messages"])
 
+        history = [s async for s in graph.aget_state_history(cfg)]
+        assert any(
+            s.values.get("last_sql_status") == "error" and s.values.get("last_error") is not None
+            for s in history
+        )
+
     row = execute_read_query(db_path, "SELECT ord_st_cd FROM orders WHERE ord_id = 102").rows[0]
     assert row["ord_st_cd"] == "PENDING"
+
+
+@pytest.mark.anyio
+async def test_malformed_schema_tool_args_return_feedback_and_recover(tmp_path: Path):
+    db_path = tmp_path / "business.db"
+    cp_path = tmp_path / "checkpoints.db"
+    seed_database(db_path)
+
+    turn = {"n": 0}
+
+    def schema_retry_reply(_: list[BaseMessage]) -> AIMessage:
+        turn["n"] += 1
+        if turn["n"] == 1:
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_bad_type",
+                        "name": "get_table_schema",
+                        "args": {"table_names": "orders"},
+                    }
+                ],
+            )
+        if turn["n"] == 2:
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_missing_key",
+                        "name": "get_table_schema",
+                        "args": {"tables": ["orders"]},
+                    }
+                ],
+            )
+        if turn["n"] == 3:
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_good_schema",
+                        "name": "get_table_schema",
+                        "args": {"table_names": ["orders"]},
+                    }
+                ],
+            )
+        return AIMessage(content="Inspected orders schema successfully.")
+
+    llm = ScriptedChatModel(
+        route_fn=lambda _: RouteDecision(intent="database_task", reason="Inspect schema."),
+        reply_fn=schema_retry_reply,
+    )
+
+    async with AsyncSqliteSaver.from_conn_string(str(cp_path)) as cp:
+        graph = build_agent_graph(llm, db_path, cp)
+        result = await graph.ainvoke(
+            {"messages": [{"role": "user", "content": "Show orders schema"}]},
+            {"configurable": {"thread_id": "thr_bad_args"}},
+        )
+
+    assert "Inspected orders schema" in result["messages"][-1].content
+    tool_msgs = [m for m in result["messages"] if m.type == "tool"]
+    assert len(tool_msgs) == 3
+    assert "TOOL_ARGS_ERROR" in str(tool_msgs[0].content)
+    assert "TOOL_ARGS_ERROR" in str(tool_msgs[1].content)
+    assert "ord_st_cd" in str(tool_msgs[2].content)
