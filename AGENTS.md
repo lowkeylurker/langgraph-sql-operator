@@ -12,7 +12,7 @@ QueryGuard is an autonomous **Text-to-SQL & Database Action Agent** built with *
 - **Implemented:**
   - Root tooling & docs: `.gitignore`, `.gitattributes`, `.env.example`, `Makefile`, `README.md`, `DESIGN.md` (locked **Emerald Studio** dual-mode design system), `.graphifyignore`, `skills-lock.json`.
   - Agent tooling: Hallmark & Graphify installed project-locally in `.agents/` and `.claude/` (plus git `post-commit` / `post-checkout` / `post-merge` / `post-rewrite` hooks for AST graph rebuilds).
-  - Backend (`backend/`): `uv` project pinned to Python `3.12`, `pydantic-settings` config (`app/core/config.py`), FastAPI app factory with CORS (`app/main.py`), `GET /api/health` (`app/api/health.py`), SQLite mock database & schema/seed helpers (`app/db/connection.py`, `app/db/schema.py`, `app/db/seed.py` -> `data/business.db`), `langgraph`, `langchain-google-genai`, `langgraph-checkpoint-sqlite`, `aiosqlite`, `sse-starlette`, Ruff + Pytest suite.
+  - Backend (`backend/`): `uv` project pinned to Python `3.12`, `pydantic-settings` config (`app/core/config.py`), FastAPI app factory with CORS (`app/main.py`), `GET /api/health` (`app/api/health.py`), SQLite mock database, schema/seed helpers, SQL guardrails & read/write executors (`app/db/connection.py`, `app/db/schema.py`, `app/db/seed.py`, `app/db/guardrails.py`, `app/db/executor.py` -> `data/business.db`), `langgraph`, `langchain-google-genai`, `langgraph-checkpoint-sqlite`, `aiosqlite`, `sse-starlette`, Ruff + Pytest suite.
   - Frontend (`frontend/`): `yarn` + Vite 6 + React 19 + TypeScript 5.7 (strict) + Tailwind CSS v4 (`@tailwindcss/vite`) with locked Emerald Studio OKLCH tokens (`src/tokens.css`, `src/base.css`, `src/index.css`, Light/Dark `[data-mode="dark"]`), ESLint 9 flat config, `@tanstack/react-query`, `axios`, `@microsoft/fetch-event-source`, `react-router-dom`, `lucide-react`, `react-markdown`, `remark-gfm`, `cnfast`, Vitest + Testing Library suite (`yarn test`), `/api` dev proxy to `:8000`, typed `AgentTransport` (`demo` + `live` SSE), and Split 2-Column SQL Studio UI (`StudioHeader`, `ChatPane`, `ThinkingSteps`, `ApprovalCard`, `StudioCanvas`).
 - **Upcoming milestones (defined in `PRD.md`, not yet implemented):**
   - LangGraph state machine: intent router (`chitchat_or_out_of_scope` vs `database_task`), 4 decoupled database tools (`list_tables`, `get_table_schema`, `execute_read_sql`, `execute_write_sql`), reflection/self-correction loop (`max_retries = 3`), HITL `interrupt_before` gate, and `thread_id` checkpoint persistence.
@@ -43,11 +43,12 @@ langgraph-sql-operator/
 │   ├── app/
 │   │   ├── main.py                 # create_app() factory & ASGI entrypoint
 │   │   ├── core/config.py          # ROOT_DIR, Settings(BaseSettings), get_settings()
-│   │   ├── db/                     # SQLite URI read-only/read-write connections, schema inspection, deterministic seed
+│   │   ├── db/                     # SQLite connections (mode=ro/rw), schema, seed, SQL guardrails, read/write executors
 │   │   └── api/health.py           # HealthResponse & GET /api/health
 │   └── tests/
 │       ├── test_config.py
 │       ├── test_db.py
+│       ├── test_db_execution.py
 │       └── test_health.py
 └── frontend/
     ├── index.html                  # Loads Rethink Sans, Figtree, JetBrains Mono + pre-paint qg-theme-mode script
