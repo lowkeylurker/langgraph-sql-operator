@@ -1,14 +1,19 @@
+import asyncio
 import json
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import httpx
+import pytest
 from fastapi.testclient import TestClient
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import RunnableLambda
 
+import app.agent.runtime as runtime_module
 from app.agent.state import RouteDecision
 from app.core.config import Settings
 from app.db.executor import execute_read_query
@@ -310,6 +315,9 @@ def test_chat_resume_handles_approve_and_reject_paths(tmp_path: Path):
         rej_events = _parse_sse_events(rej_resp.text)
         assert rej_events[-1]["type"] == "done"
         assert any(
+            e["type"] == "sql_generated" and e["sqlMeta"]["status"] == "aborted" for e in rej_events
+        )
+        assert any(
             e["type"] == "answer_delta" and "aborted" in e["delta"].lower() for e in rej_events
         )
         row_102_before = execute_read_query(
@@ -374,6 +382,32 @@ def test_chat_validation_and_error_masking(tmp_path: Path):
         )
         assert blank_msg.status_code == 422
 
+        blank_stream_thread = client.post(
+            "/api/chat/stream",
+            json={"thread_id": "   ", "message": "Show tables"},
+        )
+        assert blank_stream_thread.status_code == 422
+
+        blank_resume_thread = client.post(
+            "/api/chat/resume",
+            json={
+                "thread_id": "   ",
+                "interrupt_id": "tc_1",
+                "action": "approve",
+            },
+        )
+        assert blank_resume_thread.status_code == 422
+
+        blank_resume_interrupt = client.post(
+            "/api/chat/resume",
+            json={
+                "thread_id": "thr_val",
+                "interrupt_id": "   ",
+                "action": "approve",
+            },
+        )
+        assert blank_resume_interrupt.status_code == 422
+
         blank_edit = client.post(
             "/api/chat/resume",
             json={
@@ -393,3 +427,494 @@ def test_chat_validation_and_error_masking(tmp_path: Path):
         assert secret_token not in err_stream.text
         events = _parse_sse_events(err_stream.text)
         assert events[-1]["type"] == "error"
+
+
+def test_chat_resume_returns_503_when_api_key_missing(tmp_path: Path):
+    db_path = tmp_path / "business.db"
+    cp_path = tmp_path / "checkpoints.db"
+    seed_database(db_path)
+
+    settings_nokey = Settings(
+        _env_file=None,
+        google_api_key="",
+        database_path=str(db_path),
+        checkpoint_database_path=str(cp_path),
+    )
+    with TestClient(create_app(settings=settings_nokey)) as client:
+        resp = client.post(
+            "/api/chat/resume",
+            json={
+                "thread_id": "thr_nokey_resume",
+                "interrupt_id": "tc_1",
+                "action": "approve",
+            },
+        )
+
+    assert resp.status_code == 503
+    assert "GOOGLE_API_KEY" in resp.json()["detail"]
+
+
+def test_thread_snapshot_never_instantiates_google_chat_model(tmp_path: Path, monkeypatch):
+    db_path = tmp_path / "business.db"
+    cp_path = tmp_path / "checkpoints.db"
+    seed_database(db_path)
+
+    def fail_create_chat_model(_settings: Settings):
+        raise AssertionError("create_chat_model should not be called by get_thread_snapshot")
+
+    monkeypatch.setattr(runtime_module, "create_chat_model", fail_create_chat_model)
+
+    settings = Settings(
+        _env_file=None,
+        google_api_key="configured-key",
+        database_path=str(db_path),
+        checkpoint_database_path=str(cp_path),
+    )
+    with TestClient(create_app(settings=settings)) as client:
+        resp = client.get("/api/threads/thr_noop_check")
+
+    assert resp.status_code == 200
+    assert resp.json()["exists"] is False
+
+
+def test_stream_turn_blocks_new_message_when_write_interrupt_pending(tmp_path: Path):
+    db_path = tmp_path / "business.db"
+    cp_path = tmp_path / "checkpoints.db"
+    seed_database(db_path)
+
+    def reply_fn(messages: list[BaseMessage]) -> AIMessage:
+        last = messages[-1]
+        if last.type == "tool":
+            return AIMessage(content="Order updated successfully.")
+        return AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "id": "tc_pending_guard",
+                    "name": "execute_write_sql",
+                    "args": {
+                        "sql": "UPDATE orders SET ord_st_cd = 'CANCELLED' WHERE ord_id = 102;",
+                    },
+                }
+            ],
+        )
+
+    llm = ApiScriptedChatModel(
+        route_fn=lambda _: RouteDecision(intent="database_task", reason="Update order."),
+        reply_fn=reply_fn,
+    )
+    settings = Settings(
+        _env_file=None,
+        google_api_key="test-key",
+        database_path=str(db_path),
+        checkpoint_database_path=str(cp_path),
+    )
+
+    with TestClient(create_app(settings=settings, llm=llm)) as client:
+        s1 = client.post(
+            "/api/chat/stream",
+            json={"thread_id": "thr_pending_guard", "message": "Cancel order 102"},
+        )
+        interrupt_id = next(e for e in _parse_sse_events(s1.text) if e["type"] == "hitl_interrupt")[
+            "interrupt"
+        ]["interruptId"]
+        snap_before = client.get("/api/threads/thr_pending_guard").json()
+
+        blocked = client.post(
+            "/api/chat/stream",
+            json={"thread_id": "thr_pending_guard", "message": "Show all customers"},
+        )
+        assert blocked.status_code == 200
+        blocked_events = _parse_sse_events(blocked.text)
+        assert len(blocked_events) == 1
+        assert blocked_events[0]["type"] == "error"
+        assert "pending write approval" in blocked_events[0]["message"].lower()
+        assert "/api/chat/resume" in blocked_events[0]["message"]
+
+        snap_after = client.get("/api/threads/thr_pending_guard").json()
+        assert snap_after["pendingInterrupt"]["interruptId"] == interrupt_id
+        assert snap_after["messageCount"] == snap_before["messageCount"]
+
+        resumed = client.post(
+            "/api/chat/resume",
+            json={
+                "thread_id": "thr_pending_guard",
+                "interrupt_id": interrupt_id,
+                "action": "approve",
+            },
+        )
+        assert resumed.status_code == 200
+        assert _parse_sse_events(resumed.text)[-1]["type"] == "done"
+
+
+@pytest.mark.anyio
+async def test_concurrent_resume_on_same_thread_returns_409_and_runs_write_once(
+    tmp_path: Path, monkeypatch
+):
+    db_path = tmp_path / "business.db"
+    cp_path = tmp_path / "checkpoints.db"
+    seed_database(db_path)
+
+    import app.agent.nodes as nodes_module
+
+    entered_write = threading.Event()
+    allow_write_finish = threading.Event()
+    orig_run_write = nodes_module.run_write_sql_detailed
+    write_call_count = {"n": 0}
+
+    def slow_run_write(db_p: Path, sql: str) -> tuple[str, str | None]:
+        write_call_count["n"] += 1
+        entered_write.set()
+        assert allow_write_finish.wait(timeout=5.0)
+        return orig_run_write(db_p, sql)
+
+    monkeypatch.setattr(nodes_module, "run_write_sql_detailed", slow_run_write)
+
+    def reply_fn(messages: list[BaseMessage]) -> AIMessage:
+        last = messages[-1]
+        if last.type == "tool":
+            return AIMessage(content="Customer inserted once.")
+        return AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "id": "tc_insert_once",
+                    "name": "execute_write_sql",
+                    "args": {
+                        "sql": (
+                            "INSERT INTO customers "
+                            "(cust_id, full_name, email, city, tier_level, created_at) "
+                            "VALUES (999, 'Concurrent Test', 'conc@example.com', "
+                            "'Austin', 'Gold', '2026-12-02');"
+                        ),
+                    },
+                }
+            ],
+        )
+
+    llm = ApiScriptedChatModel(
+        route_fn=lambda _: RouteDecision(intent="database_task", reason="Insert customer."),
+        reply_fn=reply_fn,
+    )
+    settings = Settings(
+        _env_file=None,
+        google_api_key="test-key",
+        database_path=str(db_path),
+        checkpoint_database_path=str(cp_path),
+    )
+    application = create_app(settings=settings, llm=llm)
+
+    async with application.router.lifespan_context(application):
+        transport = httpx.ASGITransport(app=application)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            start_resp = await client.post(
+                "/api/chat/stream",
+                json={"thread_id": "thr_conc", "message": "Add test customer"},
+            )
+            interrupt_id = next(
+                e for e in _parse_sse_events(start_resp.text) if e["type"] == "hitl_interrupt"
+            )["interrupt"]["interruptId"]
+
+            first_task = asyncio.create_task(
+                client.post(
+                    "/api/chat/resume",
+                    json={
+                        "thread_id": "thr_conc",
+                        "interrupt_id": interrupt_id,
+                        "action": "approve",
+                    },
+                )
+            )
+            try:
+                while not entered_write.is_set():
+                    await asyncio.sleep(0.01)
+
+                second_resp = await client.post(
+                    "/api/chat/resume",
+                    json={
+                        "thread_id": "thr_conc",
+                        "interrupt_id": interrupt_id,
+                        "action": "approve",
+                    },
+                )
+                assert second_resp.status_code == 409
+                assert "active" in second_resp.json()["detail"].lower()
+
+                concurrent_stream_resp = await client.post(
+                    "/api/chat/stream",
+                    json={"thread_id": "thr_conc", "message": "Hello"},
+                )
+                assert concurrent_stream_resp.status_code == 409
+            finally:
+                allow_write_finish.set()
+
+            first_resp = await first_task
+            assert first_resp.status_code == 200
+            assert _parse_sse_events(first_resp.text)[-1]["type"] == "done"
+
+            # Verify lock was released after stream completed
+            snap = await client.get("/api/threads/thr_conc")
+            assert snap.status_code == 200
+            assert snap.json()["pendingInterrupt"] is None
+
+    assert write_call_count["n"] == 1
+    rows = execute_read_query(db_path, "SELECT cust_id FROM customers WHERE cust_id = 999").rows
+    assert len(rows) == 1
+
+
+def test_stream_reports_accurate_attempts_and_error_steps_for_tool_failures(tmp_path: Path):
+    db_path = tmp_path / "business.db"
+    cp_path = tmp_path / "checkpoints.db"
+    seed_database(db_path)
+
+    step = {"n": 0}
+
+    def reply_fn(_: list[BaseMessage]) -> AIMessage:
+        step["n"] += 1
+        n = step["n"]
+        if n == 1:
+            # Mixed batch: list_tables + execute_write_sql -> blocked with TOOL_ROUTING_ERROR
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {"id": "tc_mix_list", "name": "list_tables", "args": {}},
+                    {
+                        "id": "tc_mix_write",
+                        "name": "execute_write_sql",
+                        "args": {"sql": "DELETE FROM orders WHERE ord_id = 102;"},
+                    },
+                ],
+            )
+        if n == 2:
+            # Malformed get_table_schema args -> TOOL_ARGS_ERROR
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "tc_bad_schema",
+                        "name": "get_table_schema",
+                        "args": {"table_names": "orders"},
+                    }
+                ],
+            )
+        if n == 3:
+            # First failing execute_read_sql -> attempt 1
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "tc_retry_1",
+                        "name": "execute_read_sql",
+                        "args": {"sql": "SELECT status FROM orders"},
+                    }
+                ],
+            )
+        if n == 4:
+            # Retry succeeding execute_read_sql -> attempt 2
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "tc_retry_2",
+                        "name": "execute_read_sql",
+                        "args": {
+                            "sql": (
+                                "SELECT ord_st_cd, COUNT(*) AS cnt FROM orders GROUP BY ord_st_cd"
+                            )
+                        },
+                    }
+                ],
+            )
+        return AIMessage(content="Completed query after recovery.")
+
+    llm = ApiScriptedChatModel(
+        route_fn=lambda _: RouteDecision(intent="database_task", reason="Query orders."),
+        reply_fn=reply_fn,
+    )
+    settings = Settings(
+        _env_file=None,
+        google_api_key="test-key",
+        database_path=str(db_path),
+        checkpoint_database_path=str(cp_path),
+    )
+
+    with TestClient(create_app(settings=settings, llm=llm)) as client:
+        resp = client.post(
+            "/api/chat/stream",
+            json={"thread_id": "thr_steps", "message": "Count orders by status"},
+        )
+        assert resp.status_code == 200
+        events = _parse_sse_events(resp.text)
+
+        steps = [e["step"] for e in events if e["type"] == "thinking_step"]
+        list_steps = [s for s in steps if s["node"] == "list_tables"]
+        schema_steps = [s for s in steps if s["node"] == "get_table_schema"]
+        assert list_steps and all(s["status"] in ("warn", "error") for s in list_steps)
+        assert schema_steps and all(s["status"] in ("warn", "error") for s in schema_steps)
+
+        sql_metas = [e["sqlMeta"] for e in events if e["type"] == "sql_generated"]
+        assert any(m["status"] == "pending" and m["attempt"] == 1 for m in sql_metas)
+        assert any(m["status"] == "error" and m["attempt"] == 1 for m in sql_metas)
+        assert any(m["status"] == "pending" and m["attempt"] == 2 for m in sql_metas)
+        assert any(m["status"] == "executed" and m["attempt"] == 2 for m in sql_metas)
+
+        snap = client.get("/api/threads/thr_steps").json()
+        assert snap["activeSql"]["attempt"] == 2
+        assert snap["activeSql"]["status"] == "executed"
+
+
+@pytest.mark.anyio
+async def test_multi_read_sql_batch_and_json_tool_error_translation(tmp_path: Path):
+    from langchain_core.messages import ToolMessage
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+    db_path = tmp_path / "business.db"
+    cp_path = tmp_path / "checkpoints.db"
+    seed_database(db_path)
+
+    step = {"n": 0}
+
+    def reply_fn(_: list[BaseMessage]) -> AIMessage:
+        step["n"] += 1
+        if step["n"] == 1:
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "tc_b1",
+                        "name": "execute_read_sql",
+                        "args": {"sql": "SELECT nonexistent FROM orders"},
+                    },
+                    {
+                        "id": "tc_b2",
+                        "name": "execute_read_sql",
+                        "args": {"sql": "SELECT cust_id, full_name FROM customers LIMIT 2"},
+                    },
+                ],
+            )
+        return AIMessage(content="Done.")
+
+    llm = ApiScriptedChatModel(
+        route_fn=lambda _: RouteDecision(intent="database_task", reason="Batch read."),
+        reply_fn=reply_fn,
+    )
+    settings = Settings(
+        _env_file=None,
+        google_api_key="test-key",
+        database_path=str(db_path),
+        checkpoint_database_path=str(cp_path),
+    )
+
+    with TestClient(create_app(settings=settings, llm=llm)) as client:
+        resp = client.post(
+            "/api/chat/stream",
+            json={"thread_id": "thr_multi_read", "message": "Run batch"},
+        )
+        assert resp.status_code == 200
+        events = _parse_sse_events(resp.text)
+        sql_metas = [e["sqlMeta"] for e in events if e["type"] == "sql_generated"]
+        assert any(
+            m["status"] == "error"
+            and m["attempt"] == 1
+            and m["sql"] == "SELECT nonexistent FROM orders"
+            for m in sql_metas
+        )
+        assert any(
+            m["status"] == "executed" and m["attempt"] == 2 and "customers" in m["sql"]
+            for m in sql_metas
+        )
+        assert any(e["type"] == "sql_result" and e["result"]["rowCount"] == 2 for e in events)
+
+    async with AsyncSqliteSaver.from_conn_string(str(cp_path)) as cp:
+        rt = runtime_module.AgentRuntime(settings=settings, checkpointer=cp)
+        json_err_events = rt._translate_update(
+            "read_tools",
+            {
+                "messages": [
+                    ToolMessage(
+                        tool_call_id="tc_lt",
+                        name="list_tables",
+                        content=json.dumps({"status": "error", "error": "DB unreadable"}),
+                    ),
+                    ToolMessage(
+                        tool_call_id="tc_gs",
+                        name="get_table_schema",
+                        content=json.dumps({"status": "error", "error": "Schema error"}),
+                    ),
+                ]
+            },
+            3,
+        )
+        assert [e["step"]["status"] for e in json_err_events] == ["error", "error"]
+        assert json_err_events[0]["step"]["errorMessage"] == "DB unreadable"
+        assert json_err_events[1]["step"]["errorMessage"] == "Schema error"
+
+
+@pytest.mark.anyio
+async def test_edit_approve_preserves_ai_message_metadata(tmp_path: Path):
+    db_path = tmp_path / "business.db"
+    cp_path = tmp_path / "checkpoints.db"
+    seed_database(db_path)
+
+    def edit_meta_reply(messages: list[BaseMessage]) -> AIMessage:
+        if messages[-1].type == "tool":
+            return AIMessage(content="Updated.")
+        return AIMessage(
+            content="Preparing write.",
+            additional_kwargs={"thought_sig": "abc123"},
+            response_metadata={"model": "gemini-test"},
+            tool_calls=[
+                {
+                    "id": "tc_edit_meta",
+                    "name": "execute_write_sql",
+                    "args": {
+                        "sql": "UPDATE orders SET ord_st_cd = 'CANCELLED' WHERE ord_id = 102;"
+                    },
+                }
+            ],
+        )
+
+    settings = Settings(
+        _env_file=None,
+        google_api_key="test-key",
+        database_path=str(db_path),
+        checkpoint_database_path=str(cp_path),
+    )
+    edit_app = create_app(
+        settings=settings,
+        llm=ApiScriptedChatModel(
+            route_fn=lambda _: RouteDecision(intent="database_task", reason="Write."),
+            reply_fn=edit_meta_reply,
+        ),
+    )
+    async with edit_app.router.lifespan_context(edit_app):
+        transport = httpx.ASGITransport(app=edit_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as edit_client:
+            s_edit = await edit_client.post(
+                "/api/chat/stream",
+                json={"thread_id": "thr_edit_meta", "message": "Cancel 102"},
+            )
+            int_id = next(
+                e for e in _parse_sse_events(s_edit.text) if e["type"] == "hitl_interrupt"
+            )["interrupt"]["interruptId"]
+            res_edit = await edit_client.post(
+                "/api/chat/resume",
+                json={
+                    "thread_id": "thr_edit_meta",
+                    "interrupt_id": int_id,
+                    "action": "edit_approve",
+                    "editedSql": "UPDATE orders SET ord_st_cd = 'CANCELLED' WHERE ord_id = 108;",
+                },
+            )
+            assert res_edit.status_code == 200
+
+        state = await edit_app.state.agent_runtime._get_read_only_graph().aget_state(
+            {"configurable": {"thread_id": "thr_edit_meta"}}
+        )
+        edited_ai_msgs = [
+            m
+            for m in state.values["messages"]
+            if m.type == "ai" and getattr(m, "additional_kwargs", {}).get("thought_sig") == "abc123"
+        ]
+        assert edited_ai_msgs
+        assert edited_ai_msgs[0].response_metadata.get("model") == "gemini-test"

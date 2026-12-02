@@ -40,3 +40,16 @@ def test_configure_langsmith_disables_tracing_when_key_missing(monkeypatch):
     assert enabled is False
     assert os.environ["LANGSMITH_TRACING"] == "false"
     assert os.environ["LANGCHAIN_TRACING_V2"] == "false"
+
+
+def test_configure_langsmith_disables_tracing_when_enabled_flag_has_blank_key(monkeypatch):
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("LANGCHAIN_TRACING_V2", "true")
+
+    settings = Settings(_env_file=None, langsmith_tracing=True, langsmith_api_key="   ")
+
+    enabled = configure_langsmith(settings)
+
+    assert enabled is False
+    assert os.environ["LANGSMITH_TRACING"] == "false"
+    assert os.environ["LANGCHAIN_TRACING_V2"] == "false"

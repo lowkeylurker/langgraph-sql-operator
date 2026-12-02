@@ -1,8 +1,10 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from app.agent.state import extract_text_content
-from app.agent.tools import create_db_tools
+from app.agent.tools import create_db_tools, run_read_sql_detailed
 from app.db.seed import seed_database
 
 
@@ -67,3 +69,34 @@ def test_execute_write_sql_mutates_database_and_rejects_ddl(tmp_path: Path):
 
     ddl_raw = bundle.execute_write_sql.invoke({"sql": "DROP TABLE orders;"})
     assert ddl_raw.startswith("SQL_WRITE_ERROR:")
+
+
+def test_run_read_sql_detailed_returns_tuple_and_validates_max_llm_rows(tmp_path: Path):
+    db_path = tmp_path / "business.db"
+    seed_database(db_path)
+
+    obs, ui_res, err = run_read_sql_detailed(
+        db_path,
+        "SELECT cust_id, full_name FROM customers ORDER BY cust_id LIMIT 3;",
+        max_ui_rows=10,
+        max_llm_rows=2,
+    )
+    assert err is None
+    assert ui_res is not None
+    assert ui_res["rowCount"] == 3
+    assert len(ui_res["rows"]) == 3
+    obs_data = json.loads(obs)
+    assert obs_data["truncated_for_llm"] is True
+    assert len(obs_data["rows"]) == 2
+
+    err_obs, err_ui, err_msg = run_read_sql_detailed(
+        db_path,
+        "SELECT missing_col FROM customers;",
+    )
+    assert err_ui is None
+    assert err_msg is not None
+    assert "no such column" in err_msg
+    assert err_obs.startswith("SQL_ERROR:")
+
+    with pytest.raises(ValueError, match="max_llm_rows"):
+        run_read_sql_detailed(db_path, "SELECT 1;", max_llm_rows=0)

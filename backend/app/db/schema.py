@@ -106,7 +106,8 @@ def inspect_table(
         ).fetchone()
         ddl = str(ddl_row["sql"]) if ddl_row is not None and ddl_row["sql"] else ""
 
-        pragma_rows = conn.execute(f'PRAGMA table_info("{table_name}")').fetchall()
+        escaped_table = table_name.replace('"', '""')
+        pragma_rows = conn.execute(f'PRAGMA table_info("{escaped_table}")').fetchall()
         columns = [
             ColumnInfo(
                 name=str(row["name"]),
@@ -119,7 +120,7 @@ def inspect_table(
         ]
 
         sample_cursor = conn.execute(
-            f'SELECT * FROM "{table_name}" LIMIT ?',
+            f'SELECT * FROM "{escaped_table}" LIMIT ?',
             (sample_limit,),
         )
         sample_rows = [dict(row) for row in sample_cursor.fetchall()]

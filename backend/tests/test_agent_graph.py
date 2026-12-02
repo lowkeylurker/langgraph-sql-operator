@@ -137,6 +137,7 @@ async def test_tc02_self_correction_recovers_and_enforces_max_retries(tmp_path: 
         )
 
     assert result["retry_count"] == 1
+    assert result["last_sql_attempt"] == 2
     assert result["last_sql_status"] == "executed"
     assert result["last_result"]["rowCount"] == 4
     assert "Revenue grouped by ord_st_cd" in result["messages"][-1].content
@@ -169,6 +170,7 @@ async def test_tc02_self_correction_recovers_and_enforces_max_retries(tmp_path: 
         )
 
     assert exhausted["retry_count"] == 3
+    assert exhausted["last_sql_attempt"] == 3
     assert fail_counter["n"] == 3
     assert "3 attempts" in exhausted["messages"][-1].content
 
@@ -428,3 +430,112 @@ async def test_malformed_schema_tool_args_return_feedback_and_recover(tmp_path: 
     assert "TOOL_ARGS_ERROR" in str(tool_msgs[0].content)
     assert "TOOL_ARGS_ERROR" in str(tool_msgs[1].content)
     assert "ord_st_cd" in str(tool_msgs[2].content)
+
+
+@pytest.mark.anyio
+async def test_multi_turn_conversational_slicing_strips_tool_history_and_preserves_metadata(
+    tmp_path: Path,
+):
+    db_path = tmp_path / "business.db"
+    cp_path = tmp_path / "checkpoints.db"
+    seed_database(db_path)
+
+    captured_router_msgs: list[list[BaseMessage]] = []
+    captured_chitchat_msgs: list[list[BaseMessage]] = []
+    turn_step = {"n": 0}
+
+    def route_fn(messages: list[BaseMessage]) -> RouteDecision:
+        captured_router_msgs.append(list(messages))
+        last_human = [m for m in messages if m.type == "human"][-1]
+        if "thanks" in str(last_human.content).lower():
+            return RouteDecision(intent="chitchat_or_out_of_scope", reason="Polite thanks.")
+        return RouteDecision(intent="database_task", reason="SQL task.")
+
+    def reply_fn(messages: list[BaseMessage]) -> AIMessage:
+        turn_step["n"] += 1
+        step = turn_step["n"]
+        # Turn 1 generates 4 tool calls + 4 tool responses + final answer = 9+ messages
+        if step == 1:
+            return AIMessage(
+                content="",
+                tool_calls=[{"id": "t1_list", "name": "list_tables", "args": {}}],
+            )
+        if step == 2:
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "t1_schema",
+                        "name": "get_table_schema",
+                        "args": {"table_names": ["orders"]},
+                    }
+                ],
+            )
+        if step == 3:
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "t1_bad_sql",
+                        "name": "execute_read_sql",
+                        "args": {"sql": "SELECT status FROM orders"},
+                    }
+                ],
+            )
+        if step == 4:
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "t1_good_sql",
+                        "name": "execute_read_sql",
+                        "args": {"sql": "SELECT COUNT(*) AS cnt FROM orders"},
+                    }
+                ],
+            )
+        if step == 5:
+            return AIMessage(
+                content="There are 8 orders in the database.",
+                additional_kwargs={"provider_tag": "sql_final"},
+                response_metadata={"finish_reason": "STOP"},
+            )
+        captured_chitchat_msgs.append(list(messages))
+        return AIMessage(
+            content="You're welcome!",
+            additional_kwargs={"provider_tag": "chitchat_final"},
+            response_metadata={"finish_reason": "STOP"},
+        )
+
+    llm = ScriptedChatModel(route_fn=route_fn, reply_fn=reply_fn)
+
+    async with AsyncSqliteSaver.from_conn_string(str(cp_path)) as cp:
+        graph = build_agent_graph(llm, db_path, cp)
+        cfg = {"configurable": {"thread_id": "thr_multiturn"}}
+
+        res1 = await graph.ainvoke(
+            {"messages": [{"role": "user", "content": "How many orders?"}]},
+            cfg,
+        )
+        assert len(res1["messages"]) >= 10
+        assert res1["messages"][-1].additional_kwargs.get("provider_tag") == "sql_final"
+        assert res1["messages"][-1].response_metadata.get("finish_reason") == "STOP"
+
+        res2 = await graph.ainvoke(
+            {"messages": [{"role": "user", "content": "Thanks!"}]},
+            cfg,
+        )
+        assert res2["messages"][-1].additional_kwargs.get("provider_tag") == "chitchat_final"
+
+    assert len(captured_router_msgs) == 2
+    assert len(captured_chitchat_msgs) == 1
+
+    for msg_batch in (captured_router_msgs[1], captured_chitchat_msgs[0]):
+        non_system = [m for m in msg_batch if m.type != "system"]
+        assert all(m.type in ("human", "ai") for m in non_system)
+        assert not any(isinstance(m, ToolMessage) for m in non_system)
+        assert not any(getattr(m, "tool_calls", None) for m in non_system)
+        assert [m.content for m in non_system] == [
+            "How many orders?",
+            "There are 8 orders in the database.",
+            "Thanks!",
+        ]

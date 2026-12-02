@@ -25,6 +25,7 @@ class AgentState(TypedDict):
     last_sql: str | None
     last_sql_kind: Literal["read", "write"] | None
     last_sql_status: Literal["pending", "executed", "error", "aborted"] | None
+    last_sql_attempt: int | None
     last_result: dict[str, Any] | None
     last_error: str | None
 

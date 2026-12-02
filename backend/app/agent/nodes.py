@@ -3,7 +3,7 @@ from pathlib import Path
 from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool, ToolException
 from langgraph.graph import END
 from pydantic import ValidationError
@@ -46,6 +46,22 @@ def _invoke_tool_safely(tool: BaseTool, name: str, raw_args: Any) -> str:
         return f"TOOL_ARGS_ERROR: Invalid arguments for '{name}': {exc}"
 
 
+def _recent_conversational_messages(
+    messages: list[AnyMessage],
+    limit: int,
+) -> list[AnyMessage]:
+    """Keep only user and plain assistant messages so slicing never orphans ToolMessages."""
+    if limit <= 0:
+        return []
+    conversational = [
+        msg
+        for msg in messages
+        if isinstance(msg, HumanMessage)
+        or (isinstance(msg, AIMessage) and not getattr(msg, "tool_calls", None))
+    ]
+    return conversational[-limit:]
+
+
 def create_graph_nodes(
     llm: BaseChatModel,
     db_path: Path,
@@ -58,7 +74,7 @@ def create_graph_nodes(
     llm_with_tools = llm.bind_tools(tools.all_tools)
 
     async def intent_router(state: AgentState) -> dict[str, Any]:
-        recent_messages = state["messages"][-6:]
+        recent_messages = _recent_conversational_messages(state["messages"], 6)
         decision = await structured_router.ainvoke(
             [SystemMessage(content=INTENT_ROUTER_SYSTEM_PROMPT), *recent_messages]
         )
@@ -69,37 +85,43 @@ def create_graph_nodes(
             "last_sql": None,
             "last_sql_kind": None,
             "last_sql_status": None,
+            "last_sql_attempt": None,
             "last_result": None,
             "last_error": None,
         }
 
     async def chitchat_respond(state: AgentState) -> dict[str, Any]:
-        recent_messages = state["messages"][-8:]
+        recent_messages = _recent_conversational_messages(state["messages"], 8)
         response = await llm.ainvoke(
             [SystemMessage(content=CHITCHAT_SYSTEM_PROMPT), *recent_messages]
         )
-        text = extract_text_content(response.content)
-        return {"messages": [AIMessage(content=text)]}
+        ai_msg = response.model_copy(update={"content": extract_text_content(response.content)})
+        return {"messages": [ai_msg]}
 
     async def sql_agent(state: AgentState) -> dict[str, Any]:
         response = await llm_with_tools.ainvoke(
             [SystemMessage(content=SQL_AGENT_SYSTEM_PROMPT), *state["messages"]]
         )
         tool_calls = getattr(response, "tool_calls", None) or []
-        ai_msg = AIMessage(
-            content=extract_text_content(response.content),
-            tool_calls=tool_calls,
+        ai_msg = response.model_copy(
+            update={
+                "content": extract_text_content(response.content),
+                "tool_calls": tool_calls,
+            }
         )
+        retry_count = state.get("retry_count", 0)
         updates: dict[str, Any] = {"messages": [ai_msg]}
         for tc in tool_calls:
             if tc["name"] == "execute_read_sql":
                 updates["last_sql"] = _extract_sql_arg(tc)
                 updates["last_sql_kind"] = "read"
                 updates["last_sql_status"] = "pending"
+                updates["last_sql_attempt"] = retry_count + 1
             elif tc["name"] == "execute_write_sql":
                 updates["last_sql"] = _extract_sql_arg(tc)
                 updates["last_sql_kind"] = "write"
                 updates["last_sql_status"] = "pending"
+                updates["last_sql_attempt"] = 1
         return updates
 
     async def read_tools_node(state: AgentState) -> dict[str, Any]:
@@ -121,12 +143,14 @@ def create_graph_nodes(
                 "messages": error_msgs,
                 "last_sql_status": "error",
                 "last_error": err_msg,
+                "last_sql_attempt": state.get("last_sql_attempt"),
             }
 
         retry_count = state.get("retry_count", 0)
         last_sql = state.get("last_sql")
         last_sql_kind = state.get("last_sql_kind")
         last_sql_status = state.get("last_sql_status")
+        last_sql_attempt = state.get("last_sql_attempt")
         last_result = state.get("last_result")
         last_error: str | None = None
         tool_messages: list[ToolMessage] = []
@@ -159,6 +183,7 @@ def create_graph_nodes(
                 )
                 last_sql = sql_text
                 last_sql_kind = "read"
+                last_sql_attempt = retry_count + 1
                 if err is not None:
                     retry_count += 1
                     last_error = err
@@ -178,6 +203,7 @@ def create_graph_nodes(
             "last_sql": last_sql,
             "last_sql_kind": last_sql_kind,
             "last_sql_status": last_sql_status,
+            "last_sql_attempt": last_sql_attempt,
             "last_result": last_result,
             "last_error": last_error,
         }
@@ -219,6 +245,7 @@ def create_graph_nodes(
             "last_sql": last_sql,
             "last_sql_kind": "write",
             "last_sql_status": last_sql_status,
+            "last_sql_attempt": state.get("last_sql_attempt") or 1,
             "last_error": last_error,
         }
 

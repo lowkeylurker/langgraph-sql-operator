@@ -2,16 +2,26 @@ import json
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sse_starlette.sse import EventSourceResponse
+from starlette.background import BackgroundTask
 
 from app.agent.runtime import (
     AgentRuntime,
     InterruptNotFoundError,
     InvalidResumeEditError,
+    LlmNotConfiguredError,
+    ThreadBusyError,
 )
 
 router = APIRouter(prefix="/api", tags=["chat"])
+
+
+def _require_non_blank(value: str) -> str:
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError("Must not be blank or whitespace-only.")
+    return stripped
 
 
 class ChatStreamRequest(BaseModel):
@@ -19,6 +29,11 @@ class ChatStreamRequest(BaseModel):
 
     thread_id: str = Field(min_length=1)
     message: str = Field(min_length=1)
+
+    @field_validator("thread_id")
+    @classmethod
+    def _validate_thread_id(cls, value: str) -> str:
+        return _require_non_blank(value)
 
 
 class ChatResumeRequest(BaseModel):
@@ -31,6 +46,11 @@ class ChatResumeRequest(BaseModel):
     action: Literal["approve", "reject", "edit_approve"]
     reason: str | None = None
     edited_sql: str | None = Field(default=None, alias="editedSql")
+
+    @field_validator("thread_id", "interrupt_id")
+    @classmethod
+    def _validate_non_blank_ids(cls, value: str) -> str:
+        return _require_non_blank(value)
 
 
 class HitlInterruptPayload(BaseModel):
@@ -94,15 +114,31 @@ async def stream_chat(
             detail="Message must not be blank.",
         )
 
-    async def event_generator():
-        async for event in runtime.stream_turn(
-            payload.thread_id,
-            prompt,
-            request.is_disconnected,
-        ):
-            yield {"data": json.dumps(event, ensure_ascii=False)}
+    try:
+        lease_token = await runtime.acquire_thread(payload.thread_id)
+    except ThreadBusyError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
-    return EventSourceResponse(event_generator())
+    async def event_generator():
+        try:
+            async for event in runtime.stream_turn(
+                payload.thread_id,
+                prompt,
+                request.is_disconnected,
+                lease_token=lease_token,
+            ):
+                yield {"data": json.dumps(event, ensure_ascii=False)}
+        finally:
+            await runtime.release_thread(payload.thread_id, lease_token)
+
+    try:
+        return EventSourceResponse(
+            event_generator(),
+            background=BackgroundTask(runtime.release_thread, payload.thread_id, lease_token),
+        )
+    except BaseException:
+        await runtime.release_thread(payload.thread_id, lease_token)
+        raise
 
 
 @router.post("/chat/resume")
@@ -121,28 +157,46 @@ async def resume_chat(
         )
 
     try:
-        graph, config = await runtime.prepare_resume(
+        prepared = await runtime.prepare_resume(
             thread_id=payload.thread_id,
             interrupt_id=payload.interrupt_id,
             action=payload.action,
             reason=payload.reason,
             edited_sql=payload.edited_sql,
         )
-    except InterruptNotFoundError as exc:
+    except LlmNotConfiguredError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    except (ThreadBusyError, InterruptNotFoundError) as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except InvalidResumeEditError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     async def event_generator():
-        async for event in runtime.stream_resume(
-            graph,
-            config,
-            payload.action,
-            request.is_disconnected,
-        ):
-            yield {"data": json.dumps(event, ensure_ascii=False)}
+        try:
+            async for event in runtime.stream_resume(
+                prepared,
+                payload.action,
+                request.is_disconnected,
+            ):
+                yield {"data": json.dumps(event, ensure_ascii=False)}
+        finally:
+            await runtime.release_thread(payload.thread_id, prepared.lease_token)
 
-    return EventSourceResponse(event_generator())
+    try:
+        return EventSourceResponse(
+            event_generator(),
+            background=BackgroundTask(
+                runtime.release_thread,
+                payload.thread_id,
+                prepared.lease_token,
+            ),
+        )
+    except BaseException:
+        await runtime.release_thread(payload.thread_id, prepared.lease_token)
+        raise
 
 
 @router.get(

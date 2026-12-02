@@ -3,7 +3,13 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+)
 
 from app.core.config import Settings, get_settings
 from app.db.connection import connect_read_only
@@ -34,6 +40,11 @@ class SchemaColumnPayload(BaseModel):
     fk_target: str | None = Field(default=None, alias="fkTarget")
     note: str | None = None
 
+    @model_serializer(mode="wrap")
+    def _serialize_omit_none(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        serialized = handler(self)
+        return {k: v for k, v in serialized.items() if v is not None}
+
 
 class SchemaTablePayload(BaseModel):
     """Table schema, DDL, columns, and sample rows for the Schema Explorer."""
@@ -47,8 +58,9 @@ class SchemaTablePayload(BaseModel):
 
 
 def _foreign_key_map(db_path: Path, table_name: str) -> dict[str, str]:
+    escaped_table = table_name.replace('"', '""')
     with closing(connect_read_only(db_path)) as conn:
-        fk_rows = conn.execute(f'PRAGMA foreign_key_list("{table_name}")').fetchall()
+        fk_rows = conn.execute(f'PRAGMA foreign_key_list("{escaped_table}")').fetchall()
     return {str(row["from"]): f"{row['table']}.{row['to']}" for row in fk_rows}
 
 
@@ -56,7 +68,6 @@ def _foreign_key_map(db_path: Path, table_name: str) -> dict[str, str]:
     "/schema",
     response_model=list[SchemaTablePayload],
     response_model_by_alias=True,
-    response_model_exclude_none=True,
 )
 def get_schema_catalog(
     settings: Annotated[Settings, Depends(get_settings)],

@@ -1,8 +1,10 @@
+import asyncio
+import json
 import logging
 import time
 import uuid
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -44,12 +46,29 @@ class _NoopChatModel(BaseChatModel):
         return RunnableLambda(lambda _: RouteDecision(intent="database_task", reason="noop"))
 
 
+class LlmNotConfiguredError(RuntimeError):
+    """Raised when an operation requires an LLM but GOOGLE_API_KEY is not set."""
+
+
+class ThreadBusyError(RuntimeError):
+    """Raised when a thread already has an active stream or resume operation in flight."""
+
+
 class InterruptNotFoundError(Exception):
     """Raised when a thread is not awaiting the expected HITL interrupt."""
 
 
 class InvalidResumeEditError(ValueError):
     """Raised when edited SQL is missing or violates write guardrails."""
+
+
+@dataclass(frozen=True)
+class PreparedResume:
+    """Validated HITL resume state along with the thread's concurrency lease token."""
+
+    graph: CompiledStateGraph
+    config: dict[str, Any]
+    lease_token: str
 
 
 def _now_ms() -> int:
@@ -62,6 +81,62 @@ def _extract_tool_sql(tool_call: dict[str, Any]) -> str:
         return ""
     sql = raw_args.get("sql", "")
     return "" if sql is None else str(sql)
+
+
+def _extract_tool_message_error(
+    content: Any,
+) -> tuple[str, Literal["warn", "error"]] | None:
+    text = extract_text_content(content).strip()
+    for prefix in (
+        "TOOL_ROUTING_ERROR:",
+        "TOOL_ARGS_ERROR:",
+        "UNKNOWN_TOOL_ERROR:",
+        "SQL_ERROR:",
+    ):
+        if text.startswith(prefix):
+            detail = text[len(prefix) :].strip()
+            if prefix == "SQL_ERROR:" and detail:
+                detail = detail.splitlines()[0].strip()
+            return (detail or text), "warn"
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(parsed, dict) and parsed.get("status") == "error":
+            return str(parsed.get("error") or "Tool execution failed."), "error"
+    return None
+
+
+def _parse_read_sql_payload(content: Any) -> tuple[str | None, dict[str, Any] | None]:
+    text = extract_text_content(content).strip()
+    if not text.startswith("{"):
+        return None, None
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return None, None
+    if not isinstance(parsed, dict) or parsed.get("status") != "ok":
+        return None, None
+    sql_val = parsed.get("sql")
+    sql_str = str(sql_val) if isinstance(sql_val, str) else None
+    columns = parsed.get("columns")
+    rows = parsed.get("rows")
+    row_count = parsed.get("row_count")
+    execution_ms = parsed.get("execution_ms")
+    if (
+        isinstance(columns, list)
+        and isinstance(rows, list)
+        and isinstance(row_count, int)
+        and isinstance(execution_ms, (int, float))
+    ):
+        return sql_str, {
+            "columns": columns,
+            "rows": rows,
+            "rowCount": row_count,
+            "executionMs": float(execution_ms),
+        }
+    return sql_str, None
 
 
 def _step_event(
@@ -124,6 +199,25 @@ class AgentRuntime:
     settings: Settings
     checkpointer: BaseCheckpointSaver
     override_llm: BaseChatModel | None = None
+    _active_threads: dict[str, str] = field(default_factory=dict, init=False, repr=False)
+    _threads_guard: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
+
+    async def acquire_thread(self, thread_id: str) -> str:
+        """Reserve exclusive execution access for thread_id and return a lease token."""
+        lease_token = uuid.uuid4().hex
+        async with self._threads_guard:
+            if thread_id in self._active_threads:
+                raise ThreadBusyError(
+                    f"Thread '{thread_id}' already has an active operation in progress."
+                )
+            self._active_threads[thread_id] = lease_token
+        return lease_token
+
+    async def release_thread(self, thread_id: str, lease_token: str | None = None) -> None:
+        """Release the active reservation for thread_id if the lease token matches."""
+        async with self._threads_guard:
+            if lease_token is None or self._active_threads.get(thread_id) == lease_token:
+                self._active_threads.pop(thread_id, None)
 
     def _resolve_llm(self) -> BaseChatModel | None:
         if self.override_llm is not None:
@@ -144,10 +238,9 @@ class AgentRuntime:
         )
 
     def _get_read_only_graph(self) -> CompiledStateGraph:
-        # Build graph with configured LLM or _NoopChatModel just to inspect checkpointer state.
-        llm = self._resolve_llm() or _NoopChatModel()
+        # Never instantiate ChatGoogleGenerativeAI just to inspect persisted checkpoint state.
         return build_agent_graph(
-            llm,
+            _NoopChatModel(),
             self.settings.resolved_database_path,
             self.checkpointer,
             max_retries=self.settings.max_sql_retries,
@@ -185,7 +278,7 @@ class AgentRuntime:
             active_sql = {
                 "sql": values["last_sql"],
                 "kind": values.get("last_sql_kind") or "read",
-                "attempt": max(int(values.get("retry_count", 0)), 1),
+                "attempt": int(values.get("last_sql_attempt") or 1),
                 "maxAttempts": self.settings.max_sql_retries,
                 "status": values.get("last_sql_status") or "pending",
             }
@@ -204,33 +297,62 @@ class AgentRuntime:
         thread_id: str,
         message: str,
         is_disconnected: Any,
+        *,
+        lease_token: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream a user prompt through the LangGraph agent and yield UI SSE events."""
-        graph = self._get_graph()
-        if graph is None:
-            yield {
-                "type": "error",
-                "message": "GOOGLE_API_KEY is not configured on the backend server.",
-            }
-            return
+        own_lease: str | None = None
+        if lease_token is None:
+            try:
+                own_lease = await self.acquire_thread(thread_id)
+            except ThreadBusyError as exc:
+                yield {"type": "error", "message": str(exc)}
+                return
 
-        if not self.settings.resolved_database_path.is_file():
-            yield {
-                "type": "error",
-                "message": "Database file not found. Run 'make seed' to initialize business.db.",
-            }
-            return
+        try:
+            graph = self._get_graph()
+            if graph is None:
+                yield {
+                    "type": "error",
+                    "message": "GOOGLE_API_KEY is not configured on the backend server.",
+                }
+                return
 
-        yield _step_event("intent_router", "Analyzing request intent", "running")
+            if not self.settings.resolved_database_path.is_file():
+                yield {
+                    "type": "error",
+                    "message": (
+                        "Database file not found. Run 'make seed' to initialize business.db."
+                    ),
+                }
+                return
 
-        config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 24}
-        async for event in self._consume_graph_stream(
-            graph,
-            {"messages": [HumanMessage(content=message)]},
-            config,
-            is_disconnected,
-        ):
-            yield event
+            config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 24}
+            snapshot = await graph.aget_state(config)
+            pending = self._extract_pending_interrupt(snapshot)
+            if pending is not None:
+                yield {
+                    "type": "error",
+                    "message": (
+                        "This thread has a pending write approval "
+                        f"(interruptId: {pending['interruptId']}). "
+                        "Resolve it via POST /api/chat/resume before sending a new message."
+                    ),
+                }
+                return
+
+            yield _step_event("intent_router", "Analyzing request intent", "running")
+
+            async for event in self._consume_graph_stream(
+                graph,
+                {"messages": [HumanMessage(content=message)], "last_sql_attempt": None},
+                config,
+                is_disconnected,
+            ):
+                yield event
+        finally:
+            if own_lease is not None:
+                await self.release_thread(thread_id, own_lease)
 
     async def prepare_resume(
         self,
@@ -240,101 +362,114 @@ class AgentRuntime:
         action: Literal["approve", "reject", "edit_approve"],
         reason: str | None = None,
         edited_sql: str | None = None,
-    ) -> tuple[CompiledStateGraph, dict[str, Any]]:
+    ) -> PreparedResume:
         """Validate and apply an operator's HITL decision to the checkpointed graph state."""
         graph = self._get_graph()
         if graph is None:
-            raise InvalidResumeEditError("GOOGLE_API_KEY is not configured on the backend server.")
+            raise LlmNotConfiguredError("GOOGLE_API_KEY is not configured on the backend server.")
 
-        config: dict[str, Any] = {"configurable": {"thread_id": thread_id}, "recursion_limit": 24}
-        snapshot = await graph.aget_state(config)
-        pending = self._extract_pending_interrupt(snapshot)
-        if pending is None or pending["interruptId"] != interrupt_id:
-            raise InterruptNotFoundError(
-                f"No active interrupt '{interrupt_id}' pending for thread '{thread_id}'."
-            )
+        lease_token = await self.acquire_thread(thread_id)
+        try:
+            config: dict[str, Any] = {
+                "configurable": {"thread_id": thread_id},
+                "recursion_limit": 24,
+            }
+            snapshot = await graph.aget_state(config)
+            pending = self._extract_pending_interrupt(snapshot)
+            if pending is None or pending["interruptId"] != interrupt_id:
+                raise InterruptNotFoundError(
+                    f"No active interrupt '{interrupt_id}' pending for thread '{thread_id}'."
+                )
 
-        last_ai_msg = snapshot.values["messages"][-1]
-        if action == "approve":
-            return graph, config
+            last_ai_msg = snapshot.values["messages"][-1]
+            if action == "approve":
+                return PreparedResume(graph=graph, config=config, lease_token=lease_token)
 
-        if action == "edit_approve":
-            if not edited_sql or not edited_sql.strip():
-                raise InvalidResumeEditError("editedSql is required for edit_approve.")
-            try:
-                normalized_sql = validate_write_sql(edited_sql)
-            except SqlGuardrailError as exc:
-                raise InvalidResumeEditError(f"Invalid write SQL: {exc}") from exc
+            if action == "edit_approve":
+                if not edited_sql or not edited_sql.strip():
+                    raise InvalidResumeEditError("editedSql is required for edit_approve.")
+                try:
+                    normalized_sql = validate_write_sql(edited_sql)
+                except SqlGuardrailError as exc:
+                    raise InvalidResumeEditError(f"Invalid write SQL: {exc}") from exc
 
-            updated_tool_calls = [
-                {**tc, "args": {"sql": normalized_sql}} if tc["id"] == interrupt_id else tc
-                for tc in last_ai_msg.tool_calls
-            ]
+                updated_tool_calls = [
+                    {**tc, "args": {"sql": normalized_sql}} if tc["id"] == interrupt_id else tc
+                    for tc in last_ai_msg.tool_calls
+                ]
+                updated_ai = last_ai_msg.model_copy(update={"tool_calls": updated_tool_calls})
+                await graph.aupdate_state(
+                    config,
+                    {
+                        "messages": [updated_ai],
+                        "last_sql": normalized_sql,
+                        "last_sql_kind": "write",
+                        "last_sql_status": "pending",
+                        "last_sql_attempt": 1,
+                    },
+                )
+                return PreparedResume(graph=graph, config=config, lease_token=lease_token)
 
-            updated_ai = AIMessage(
-                id=last_ai_msg.id,
-                content=last_ai_msg.content,
-                tool_calls=updated_tool_calls,
+            # action == "reject"
+            rejection_msg = ToolMessage(
+                tool_call_id=interrupt_id,
+                name="execute_write_sql",
+                content=(
+                    "REJECTED_BY_USER: The operator aborted this write operation. "
+                    f"Reason: {reason or 'Cancelled by administrator.'} "
+                    "The database was not modified."
+                ),
             )
             await graph.aupdate_state(
                 config,
                 {
-                    "messages": [updated_ai],
-                    "last_sql": normalized_sql,
-                    "last_sql_kind": "write",
-                    "last_sql_status": "pending",
+                    "messages": [rejection_msg],
+                    "last_sql_status": "aborted",
+                    "last_error": None,
                 },
+                as_node="write_tools",
             )
-            return graph, config
-
-        # action == "reject"
-        rejection_msg = ToolMessage(
-            tool_call_id=interrupt_id,
-            name="execute_write_sql",
-            content=(
-                "REJECTED_BY_USER: The operator aborted this write operation. "
-                f"Reason: {reason or 'Cancelled by administrator.'} "
-                "The database was not modified."
-            ),
-        )
-        await graph.aupdate_state(
-            config,
-            {
-                "messages": [rejection_msg],
-                "last_sql_status": "aborted",
-                "last_error": None,
-            },
-            as_node="write_tools",
-        )
-        return graph, config
+            return PreparedResume(graph=graph, config=config, lease_token=lease_token)
+        except BaseException:
+            await self.release_thread(thread_id, lease_token)
+            raise
 
     async def stream_resume(
         self,
-        graph: CompiledStateGraph,
-        config: dict[str, Any],
+        prepared: PreparedResume,
         action: Literal["approve", "reject", "edit_approve"],
         is_disconnected: Any,
     ) -> AsyncIterator[dict[str, Any]]:
         """Resume a paused graph after HITL approval/rejection and emit SSE events."""
-        if action == "reject":
-            snapshot = await graph.aget_state(config)
-            aborted_sql = (snapshot.values or {}).get("last_sql")
-            if aborted_sql:
-                yield _sql_meta_event(
-                    str(aborted_sql),
-                    "write",
-                    1,
-                    self.settings.max_sql_retries,
-                    "aborted",
-                )
+        thread_id = str(prepared.config["configurable"]["thread_id"])
+        try:
+            if action == "reject":
+                snapshot = await prepared.graph.aget_state(prepared.config)
+                values = snapshot.values or {}
+                aborted_sql = values.get("last_sql")
+                if aborted_sql:
+                    yield _sql_meta_event(
+                        str(aborted_sql),
+                        "write",
+                        int(values.get("last_sql_attempt") or 1),
+                        self.settings.max_sql_retries,
+                        "aborted",
+                    )
 
-        yield _step_event(
-            "hitl_gate",
-            f"Operator decision received ({action})",
-            "warn" if action == "reject" else "done",
-        )
-        async for event in self._consume_graph_stream(graph, None, config, is_disconnected):
-            yield event
+            yield _step_event(
+                "hitl_gate",
+                f"Operator decision received ({action})",
+                "warn" if action == "reject" else "done",
+            )
+            async for event in self._consume_graph_stream(
+                prepared.graph,
+                None,
+                prepared.config,
+                is_disconnected,
+            ):
+                yield event
+        finally:
+            await self.release_thread(thread_id, prepared.lease_token)
 
     async def _consume_graph_stream(
         self,
@@ -344,22 +479,37 @@ class AgentRuntime:
         is_disconnected: Any,
     ) -> AsyncIterator[dict[str, Any]]:
         max_attempts = self.settings.max_sql_retries
+        tool_sql_by_id: dict[str, str] = {}
         try:
-            async for mode, chunk in graph.astream(
+            async for chunk in graph.astream(
                 graph_input,
                 config,
-                stream_mode=["updates", "messages"],
+                stream_mode="updates",
             ):
                 if await is_disconnected():
                     return
 
-                if mode != "updates" or not isinstance(chunk, dict):
+                if not isinstance(chunk, dict):
                     continue
 
                 for node_name, update in chunk.items():
                     if node_name == "__interrupt__" or not isinstance(update, dict):
                         continue
-                    for sse_evt in self._translate_update(node_name, update, max_attempts):
+                    if node_name == "sql_agent":
+                        for msg in update.get("messages") or []:
+                            for tc in getattr(msg, "tool_calls", None) or []:
+                                tc_id = tc.get("id")
+                                if tc_id is not None and tc.get("name") in (
+                                    "execute_read_sql",
+                                    "execute_write_sql",
+                                ):
+                                    tool_sql_by_id[str(tc_id)] = _extract_tool_sql(tc)
+                    for sse_evt in self._translate_update(
+                        node_name,
+                        update,
+                        max_attempts,
+                        tool_sql_by_id=tool_sql_by_id,
+                    ):
                         yield sse_evt
 
             if await is_disconnected():
@@ -390,6 +540,8 @@ class AgentRuntime:
         node_name: str,
         update: dict[str, Any],
         max_attempts: int,
+        *,
+        tool_sql_by_id: dict[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = []
 
@@ -418,19 +570,20 @@ class AgentRuntime:
                 return events
             ai_msg = msgs[-1]
             tool_calls = getattr(ai_msg, "tool_calls", None) or []
+            attempt = int(update.get("last_sql_attempt") or 1)
             if tool_calls:
                 for tc in tool_calls:
                     name = tc.get("name")
                     if name == "execute_read_sql":
                         events.append(
                             _sql_meta_event(
-                                _extract_tool_sql(tc), "read", 1, max_attempts, "pending"
+                                _extract_tool_sql(tc), "read", attempt, max_attempts, "pending"
                             )
                         )
                     elif name == "execute_write_sql":
                         events.append(
                             _sql_meta_event(
-                                _extract_tool_sql(tc), "write", 1, max_attempts, "pending"
+                                _extract_tool_sql(tc), "write", attempt, max_attempts, "pending"
                             )
                         )
             else:
@@ -440,36 +593,96 @@ class AgentRuntime:
             return events
 
         if node_name == "read_tools":
-            for msg in update.get("messages") or []:
+            msgs = update.get("messages") or []
+            read_sql_msgs = [m for m in msgs if getattr(m, "name", None) == "execute_read_sql"]
+            is_multi_read = len(read_sql_msgs) > 1
+            errors_in_batch = sum(
+                1 for m in read_sql_msgs if _extract_tool_message_error(m.content) is not None
+            )
+            current_retry = max(int(update.get("retry_count", 0)) - errors_in_batch, 0)
+            read_idx = 0
+
+            for msg in msgs:
                 tool_name = getattr(msg, "name", "read_tools")
+                tc_id = str(getattr(msg, "tool_call_id", "") or "")
+                msg_error = _extract_tool_message_error(msg.content)
+
                 if tool_name == "list_tables":
-                    events.append(_step_event("list_tables", "Listed database tables", "done"))
-                elif tool_name == "get_table_schema":
-                    events.append(
-                        _step_event(
-                            "get_table_schema", "Inspected table schema & sample rows", "done"
+                    if msg_error is not None:
+                        err_text, status_kind = msg_error
+                        events.append(
+                            _step_event(
+                                "list_tables",
+                                "Failed to list database tables",
+                                status_kind,
+                                error_message=err_text,
+                            )
                         )
-                    )
+                    else:
+                        events.append(_step_event("list_tables", "Listed database tables", "done"))
+                elif tool_name == "get_table_schema":
+                    if msg_error is not None:
+                        err_text, status_kind = msg_error
+                        events.append(
+                            _step_event(
+                                "get_table_schema",
+                                "Failed to inspect table schema",
+                                status_kind,
+                                error_message=err_text,
+                            )
+                        )
+                    else:
+                        events.append(
+                            _step_event(
+                                "get_table_schema",
+                                "Inspected table schema & sample rows",
+                                "done",
+                            )
+                        )
                 elif tool_name == "execute_read_sql":
-                    err = update.get("last_error")
-                    sql_str = update.get("last_sql") or ""
-                    retry_num = int(update.get("retry_count", 0))
-                    if err is not None:
+                    read_idx += 1
+                    is_last_read = read_idx == len(read_sql_msgs)
+                    mapped_sql = (tool_sql_by_id or {}).get(tc_id)
+                    if is_multi_read:
+                        attempt_num = current_retry + 1
+                    else:
+                        attempt_num = int(update.get("last_sql_attempt") or 1)
+
+                    if msg_error is not None:
+                        err_text, status_kind = msg_error
+                        sql_str = mapped_sql or (update.get("last_sql") or "")
+                        is_routing_block = (
+                            extract_text_content(msg.content)
+                            .strip()
+                            .startswith("TOOL_ROUTING_ERROR:")
+                        )
+                        if not is_routing_block:
+                            current_retry += 1
+                        label = (
+                            "Blocked read query in mixed read/write batch"
+                            if is_routing_block
+                            else f"SQL error detected (attempt {attempt_num}/{max_attempts})"
+                        )
                         events.append(
                             _step_event(
                                 "execute_read_sql",
-                                f"SQL error detected (attempt {retry_num}/{max_attempts})",
-                                "warn",
+                                label,
+                                status_kind,
                                 sql=sql_str,
-                                error_message=err,
+                                error_message=err_text,
                             )
                         )
                         events.append(
-                            _sql_meta_event(sql_str, "read", retry_num, max_attempts, "error")
+                            _sql_meta_event(sql_str, "read", attempt_num, max_attempts, "error")
                         )
                     else:
-                        result = update.get("last_result")
-                        attempt_num = max(retry_num + 1, 1)
+                        parsed_sql, parsed_result = _parse_read_sql_payload(msg.content)
+                        sql_str = parsed_sql or mapped_sql or (update.get("last_sql") or "")
+                        result = (
+                            update.get("last_result")
+                            if (is_last_read and update.get("last_result") is not None)
+                            else parsed_result
+                        )
                         events.append(
                             _step_event(
                                 "execute_read_sql",
@@ -485,11 +698,24 @@ class AgentRuntime:
                         )
                         if result is not None:
                             events.append({"type": "sql_result", "result": result})
+                else:
+                    err_text = msg_error[0] if msg_error is not None else "Tool call rejected."
+                    status_kind = msg_error[1] if msg_error is not None else "warn"
+                    events.append(
+                        _step_event(
+                            tool_name,
+                            f"Blocked {tool_name} in read_tools",
+                            status_kind,
+                            sql=(tool_sql_by_id or {}).get(tc_id),
+                            error_message=err_text,
+                        )
+                    )
             return events
 
         if node_name == "write_tools":
             err = update.get("last_error")
             sql_str = update.get("last_sql") or ""
+            attempt = int(update.get("last_sql_attempt") or 1)
             if err is not None:
                 events.append(
                     _step_event(
@@ -500,7 +726,7 @@ class AgentRuntime:
                         error_message=err,
                     )
                 )
-                events.append(_sql_meta_event(sql_str, "write", 1, max_attempts, "error"))
+                events.append(_sql_meta_event(sql_str, "write", attempt, max_attempts, "error"))
             else:
                 events.append(
                     _step_event(
@@ -510,7 +736,7 @@ class AgentRuntime:
                         sql=sql_str,
                     )
                 )
-                events.append(_sql_meta_event(sql_str, "write", 1, max_attempts, "executed"))
+                events.append(_sql_meta_event(sql_str, "write", attempt, max_attempts, "executed"))
             return events
 
         return events

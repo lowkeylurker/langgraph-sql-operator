@@ -46,6 +46,9 @@ def run_read_sql_detailed(
     max_llm_rows: int = DEFAULT_MAX_LLM_ROWS,
 ) -> tuple[str, dict[str, Any] | None, str | None]:
     """Execute read SQL and return (llm_observation, ui_result_dict, error_message)."""
+    if max_llm_rows < 1:
+        raise ValueError("max_llm_rows must be >= 1.")
+
     try:
         result = execute_read_query(db_path, sql, max_rows=max_ui_rows)
     except (SqlGuardrailError, sqlite3.Error, FileNotFoundError, ValueError) as exc:
@@ -106,8 +109,8 @@ def create_db_tools(
         try:
             tables = list_table_names(db_path)
         except (sqlite3.Error, FileNotFoundError) as exc:
-            return json.dumps({"status": "error", "error": str(exc)})
-        return json.dumps({"tables": tables})
+            return json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False)
+        return json.dumps({"tables": tables}, ensure_ascii=False)
 
     @tool
     def get_table_schema(table_names: list[str]) -> str:
@@ -118,7 +121,7 @@ def create_db_tools(
         try:
             available = list_table_names(db_path)
         except (sqlite3.Error, FileNotFoundError) as exc:
-            return json.dumps({"status": "error", "error": str(exc)})
+            return json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False)
 
         for name in table_names:
             try:
