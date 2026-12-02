@@ -14,6 +14,10 @@ def test_settings_defaults_without_secrets():
     assert settings.llm_configured is False
     assert settings.langsmith_enabled is False
     assert settings.resolved_database_path == (ROOT_DIR / "data/business.db").resolve()
+    assert (
+        settings.resolved_checkpoint_database_path == (ROOT_DIR / "data/checkpoints.db").resolve()
+    )
+    assert settings.max_sql_retries == 3
 
 
 def test_settings_parses_multiple_cors_origins_and_flags():
@@ -24,6 +28,8 @@ def test_settings_parses_multiple_cors_origins_and_flags():
         langsmith_tracing=True,
         langsmith_api_key="ls-key",
         database_path="/tmp/custom.db",
+        checkpoint_database_path="/tmp/custom_cp.db",
+        max_sql_retries=5,
     )
 
     assert settings.cors_origins_list == [
@@ -33,6 +39,8 @@ def test_settings_parses_multiple_cors_origins_and_flags():
     assert settings.llm_configured is True
     assert settings.langsmith_enabled is True
     assert settings.resolved_database_path == Path("/tmp/custom.db")
+    assert settings.resolved_checkpoint_database_path == Path("/tmp/custom_cp.db")
+    assert settings.max_sql_retries == 5
 
 
 def test_langsmith_disabled_when_tracing_true_but_key_missing():

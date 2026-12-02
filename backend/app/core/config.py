@@ -1,9 +1,18 @@
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT_DIR = Path(__file__).resolve().parents[3]
+
+
+def _resolve_repo_path(raw_path: str) -> Path:
+    """Resolve relative database paths against the repository root."""
+    candidate = Path(raw_path)
+    if candidate.is_absolute():
+        return candidate
+    return (ROOT_DIR / candidate).resolve()
 
 
 class Settings(BaseSettings):
@@ -26,6 +35,8 @@ class Settings(BaseSettings):
     langsmith_project: str = "queryguard-dev"
 
     database_path: str = "data/business.db"
+    checkpoint_database_path: str = "data/checkpoints.db"
+    max_sql_retries: int = Field(default=3, ge=1, le=10)
 
     @property
     def cors_origins_list(self) -> list[str]:
@@ -41,10 +52,11 @@ class Settings(BaseSettings):
 
     @property
     def resolved_database_path(self) -> Path:
-        candidate = Path(self.database_path)
-        if candidate.is_absolute():
-            return candidate
-        return (ROOT_DIR / candidate).resolve()
+        return _resolve_repo_path(self.database_path)
+
+    @property
+    def resolved_checkpoint_database_path(self) -> Path:
+        return _resolve_repo_path(self.checkpoint_database_path)
 
 
 @lru_cache(maxsize=1)
