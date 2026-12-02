@@ -2,11 +2,12 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.health import router as health_router
+from app.api.schema import router as schema_router
 from app.core.config import Settings, get_settings
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
-    active_settings = settings or get_settings()
+    active_settings = settings if settings is not None else get_settings()
 
     application = FastAPI(
         title="QueryGuard API",
@@ -25,6 +26,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     application.include_router(health_router)
+    application.include_router(schema_router)
     return application
 
 
