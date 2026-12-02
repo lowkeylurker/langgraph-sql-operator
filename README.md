@@ -16,19 +16,19 @@ See [PRD.md](./PRD.md) for product requirements, [DESIGN.md](./DESIGN.md) for th
    cp .env.example .env
    ```
 
-2. Install backend and frontend dependencies and initialize the mock SQLite database:
+2. Install backend and frontend dependencies and initialize the mock SQLite database (`data/business.db` must be seeded before running `/api/schema` or live queries):
    ```bash
    make setup
    make seed
    ```
-   (Use `make seed-reset` to drop and re-seed `data/business.db` cleanly.)
+   (Use `make seed-reset` to drop and re-seed `data/business.db` cleanly. LangGraph thread checkpoints are persisted automatically to `data/checkpoints.db`.)
 
 3. Run the backend and frontend in separate terminals:
    ```bash
    make dev-backend
    make dev-frontend
    ```
-   - Backend API: `http://localhost:8000/api/health`
+   - Backend API: `http://localhost:8000/api/health` (also serves `/api/schema`, `POST /api/chat/stream`, `POST /api/chat/resume`, and `GET /api/threads/{thread_id}`)
    - Frontend UI: `http://localhost:5173` (proxies `/api` to `:8000`)
 
 ## Quality Checks

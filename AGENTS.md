@@ -10,13 +10,17 @@ QueryGuard is an autonomous **Text-to-SQL & Database Action Agent** built with *
 
 ### Current Implementation Status
 - **Implemented:**
-  - Root tooling & docs: `.gitignore`, `.gitattributes`, `.env.example`, `Makefile`, `README.md`, `DESIGN.md` (locked **Emerald Studio** dual-mode design system), `.graphifyignore`, `skills-lock.json`.
+  - Root tooling & docs: `.gitignore`, `.gitattributes`, `.env.example`, `Makefile`, `README.md`, `CLAUDE.md`, `DESIGN.md` (locked **Emerald Studio** dual-mode design system), `.graphifyignore`, `skills-lock.json`.
   - Agent tooling: Hallmark & Graphify installed project-locally in `.agents/` and `.claude/` (plus git `post-commit` / `post-checkout` / `post-merge` / `post-rewrite` hooks for AST graph rebuilds).
-  - Backend (`backend/`): `uv` project pinned to Python `3.12`, `pydantic-settings` config (`app/core/config.py`), FastAPI app factory with CORS (`app/main.py`), `GET /api/health` (`app/api/health.py`), SQLite mock database, schema/seed helpers, SQL guardrails & read/write executors (`app/db/connection.py`, `app/db/schema.py`, `app/db/seed.py`, `app/db/guardrails.py`, `app/db/executor.py` -> `data/business.db`), `langgraph`, `langchain-google-genai`, `langgraph-checkpoint-sqlite`, `aiosqlite`, `sse-starlette`, Ruff + Pytest suite.
+  - Backend (`backend/`):
+    - Core & lifecycle: `uv` project pinned to Python `3.12`, `pydantic-settings` config (`app/core/config.py` with `database_path`, `checkpoint_database_path`, `max_sql_retries`), LangSmith SDK env propagation (`app/core/observability.py` -> `configure_langsmith()`), and FastAPI app factory (`app/main.py`) with CORS and `AsyncSqliteSaver` lifespan (`data/checkpoints.db`).
+    - SQLite data layer (`app/db/`): read-only/read-write connections (`connection.py`), schema inspection (`schema.py`), idempotent seed CLI (`seed.py` -> `data/business.db`), SQL guardrails (`guardrails.py`), and read/write executors (`executor.py`).
+    - LangGraph agent (`app/agent/`): `AgentState` & `RouteDecision` (`state.py`), router/SQL prompts (`prompts.py`), 4 decoupled DB tools (`tools.py`: `list_tables`, `get_table_schema`, `execute_read_sql`, `execute_write_sql`), graph nodes & conditional routing with `max_retries = 3` reflection cap (`nodes.py`), compiled `StateGraph` with `interrupt_before=["write_tools"]` HITL gate (`graph.py`), and `AgentRuntime` SSE streaming, resume validation, and thread snapshot inspection (`runtime.py`).
+    - HTTP & SSE API (`app/api/`): `GET /api/health` (`health.py`), `GET /api/schema` (`schema.py`), and `POST /api/chat/stream`, `POST /api/chat/resume`, `GET /api/threads/{thread_id}` (`chat.py`).
+    - Dependencies & checks: `langgraph`, `langchain-google-genai`, `langgraph-checkpoint-sqlite`, `aiosqlite`, `sse-starlette`, Ruff + Pytest suite.
   - Frontend (`frontend/`): `yarn` + Vite 6 + React 19 + TypeScript 5.7 (strict) + Tailwind CSS v4 (`@tailwindcss/vite`) with locked Emerald Studio OKLCH tokens (`src/tokens.css`, `src/base.css`, `src/index.css`, Light/Dark `[data-mode="dark"]`), ESLint 9 flat config, `@tanstack/react-query`, `axios`, `@microsoft/fetch-event-source`, `react-router-dom`, `lucide-react`, `react-markdown`, `remark-gfm`, `cnfast`, Vitest + Testing Library suite (`yarn test`), `/api` dev proxy to `:8000`, typed `AgentTransport` (`demo` + `live` SSE), and Split 2-Column SQL Studio UI (`StudioHeader`, `ChatPane`, `ThinkingSteps`, `ApprovalCard`, `StudioCanvas`).
-- **Upcoming milestones (defined in `PRD.md`, not yet implemented):**
-  - LangGraph state machine: intent router (`chitchat_or_out_of_scope` vs `database_task`), 4 decoupled database tools (`list_tables`, `get_table_schema`, `execute_read_sql`, `execute_write_sql`), reflection/self-correction loop (`max_retries = 3`), HITL `interrupt_before` gate, and `thread_id` checkpoint persistence.
-  - Real-time SSE streaming endpoints (`/api/chat/stream`), HITL resume endpoints (`/api/chat/resume`), and `/api/schema` integration for `live` transport mode.
+- **Live runtime prerequisites:**
+  - Run `make seed` to create `data/business.db` before querying `/api/schema` or running live SQL tasks, and set `GOOGLE_API_KEY` (plus optional `LANGSMITH_*` keys) in root `.env` to enable live Gemini turns.
 
 ---
 
@@ -30,6 +34,7 @@ langgraph-sql-operator/
 ├── .graphifyignore                 # Excludes .agents/, .claude/, .superpowers/, skills-lock.json from graph indexing
 ├── .agents/                        # Project-local Hallmark skill + Graphify rules/workflows (Antigravity)
 ├── .claude/                        # Project-local Graphify skill/hooks + Hallmark symlink (Claude Code)
+├── CLAUDE.md                       # Claude Code guidance (imports AGENTS.md)
 ├── DESIGN.md                       # Locked Emerald Studio design system (Light + Dark, Split SQL Studio)
 ├── Makefile                        # setup, seed, seed-reset, dev-backend, dev-frontend, lint, test
 ├── PRD.md                          # Product Requirements Document (authoritative scope)
@@ -41,15 +46,26 @@ langgraph-sql-operator/
 │   ├── pyproject.toml              # Dependencies, pytest config, ruff rules
 │   ├── uv.lock                     # Locked Python dependency graph
 │   ├── app/
-│   │   ├── main.py                 # create_app() factory & ASGI entrypoint
-│   │   ├── core/config.py          # ROOT_DIR, Settings(BaseSettings), get_settings()
+│   │   ├── main.py                 # create_app() factory, AsyncSqliteSaver lifespan & ASGI entrypoint
+│   │   ├── core/
+│   │   │   ├── config.py           # ROOT_DIR, Settings(BaseSettings), get_settings()
+│   │   │   └── observability.py    # configure_langsmith() env propagation
 │   │   ├── db/                     # SQLite connections (mode=ro/rw), schema, seed, SQL guardrails, read/write executors
-│   │   └── api/health.py           # HealthResponse & GET /api/health
+│   │   ├── agent/                  # AgentState, prompts, 4 DB tools, nodes, compiled StateGraph, SSE/HITL AgentRuntime
+│   │   └── api/
+│   │       ├── health.py           # HealthResponse & GET /api/health
+│   │       ├── schema.py           # SchemaTablePayload & GET /api/schema
+│   │       └── chat.py             # SSE POST /api/chat/stream, POST /api/chat/resume, GET /api/threads/{thread_id}
 │   └── tests/
+│       ├── test_agent_graph.py
+│       ├── test_agent_tools.py
+│       ├── test_chat_api.py
 │       ├── test_config.py
 │       ├── test_db.py
 │       ├── test_db_execution.py
-│       └── test_health.py
+│       ├── test_health.py
+│       ├── test_observability.py
+│       └── test_schema_api.py
 └── frontend/
     ├── index.html                  # Loads Rethink Sans, Figtree, JetBrains Mono + pre-paint qg-theme-mode script
     ├── package.json                # Yarn scripts: dev, build, lint, typecheck, test, preview
@@ -95,7 +111,7 @@ Run from repository root:
 - `make dev-backend` — run FastAPI dev server on `http://0.0.0.0:8000` (`--reload`).
 - `make dev-frontend` — run Vite dev server on `http://localhost:5173` (proxies `/api` to `:8000`).
 - `make lint` — run `ruff check .`, `ruff format --check .`, `yarn typecheck`, and `yarn lint`.
-- `make test` — run `uv run pytest -v` and `yarn build`.
+- `make test` — run `uv run pytest -v`, `yarn test`, and `yarn build`.
 
 Targeted commands:
 - Format backend: `cd backend && uv run ruff format .`
@@ -125,7 +141,7 @@ All future features must preserve these non-negotiable rules from `PRD.md`:
 6. **Observability & persistence (FR-11..FR-13, NFR-01, NFR-03):**
    - Stream intermediate graph node transitions over SSE (`TTFE <= 1.5s`).
    - Persist graph state and conversation history by `thread_id`.
-   - Note for LangSmith: `Settings` reads `LANGSMITH_*` onto Python attributes, while the `langsmith` SDK reads `os.environ` directly — explicitly propagate enabled LangSmith settings into `os.environ` (or client config) when initializing the agent runtime.
+   - Note for LangSmith: `Settings` reads `LANGSMITH_*` onto Python attributes, while the `langsmith` SDK reads `os.environ` directly — `configure_langsmith()` (`app/core/observability.py`, called in `create_app()` lifespan) propagates enabled LangSmith settings into `os.environ`.
 7. **Mock DB schema (`business.db`):**
    - `customers(cust_id, full_name, email, city, tier_level, created_at)`
    - `products(prod_id, prod_name, category, unit_price, stock_qty)`
@@ -138,10 +154,10 @@ All future features must preserve these non-negotiable rules from `PRD.md`:
 
 ### Architecture & Module Boundaries
 - **Layered separation inside `backend/app/`:**
-  - `app/core/` — configuration (`config.py`), logging, lifecycle wiring.
+  - `app/core/` — configuration (`config.py`), LangSmith observability (`observability.py`), logging, lifecycle wiring.
   - `app/api/` — HTTP/SSE FastAPI routers and Pydantic request/response schemas only. No raw SQL, LLM prompts, or LangGraph node logic inside route handlers.
-  - `app/db/` *(when added)* — SQLite connection helpers, schema inspection, read/write execution, seed script.
-  - `app/agent/` *(when added)* — LangGraph state (`TypedDict`/`BaseModel`), router/agent/reflection nodes, tool definitions, checkpointer setup.
+  - `app/db/` — SQLite connection helpers, schema inspection, SQL guardrails, read/write execution, seed script.
+  - `app/agent/` — LangGraph state (`TypedDict`/`BaseModel`), prompts, 4 DB tools, router/agent/reflection nodes, compiled graph, and checkpointed `AgentRuntime`.
 - **No circular imports:** Dependency direction flows `api -> agent/db -> core` (never `core -> api/agent`).
 - **App factory pattern:** Always register new routers, middleware, and lifespan hooks inside `create_app(settings: Settings | None = None)` in `backend/app/main.py`. Check `if settings is not None:` explicitly rather than truthiness.
 
@@ -183,8 +199,8 @@ All future features must preserve these non-negotiable rules from `PRD.md`:
 ### Component Architecture & Hooks
 - **Split by responsibility:**
   - `src/lib/` — pure API/SSE clients, types, formatters, storage helpers (no JSX).
-  - `src/hooks/` *(when added)* — stateful chat/SSE/session hooks (`useAgentStream`, `useThreadSession`).
-  - `src/components/` *(when added)* — focused presentational/interactive UI units (e.g., `ThinkingSteps`, `SqlResultTable`, `ApprovalCard`, `ChatInput`).
+  - `src/hooks/` — stateful chat/SSE/session hooks (`useAgentStream`, `useThreadSession`, `useThemeMode`).
+  - `src/components/` — focused presentational/interactive UI units (`StudioHeader`, `ChatPane`, `ThinkingSteps`, `ApprovalCard`, `StudioCanvas`, `SqlResultTable`, `SqlCodeView`, `GraphTraceView`, `SchemaExplorer`).
 - **Keep components concise and readable:** Extract sub-components or custom hooks before a component grows unwieldy or mixes SSE parsing with JSX rendering.
 - **Request cancellation & race-condition safety:**
   - Always pass `AbortSignal` to `fetch` calls triggered in `useEffect` and abort on unmount.
