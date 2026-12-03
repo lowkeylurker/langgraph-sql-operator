@@ -1,10 +1,11 @@
-import { fetchLiveSchemaCatalog } from "./api";
+import { fetchLiveSchemaCatalog, fetchThreadSnapshot } from "./api";
 import { createMockAgentTransport } from "./mockAgentTransport";
 import { postSseStream } from "./sseClient";
 import type {
   AgentStreamEvent,
   HitlDecision,
   SchemaTable,
+  ThreadSnapshot,
   TransportMode,
 } from "./types";
 
@@ -24,6 +25,7 @@ export interface AgentTransport {
     onEvent: (event: AgentStreamEvent) => void;
   }): Promise<void>;
   getSchemaCatalog(signal?: AbortSignal): Promise<SchemaTable[]>;
+  getThreadSnapshot?(threadId: string, signal?: AbortSignal): Promise<ThreadSnapshot | null>;
 }
 
 function createLiveAgentTransport(): AgentTransport {
@@ -51,6 +53,9 @@ function createLiveAgentTransport(): AgentTransport {
     },
     async getSchemaCatalog(signal) {
       return fetchLiveSchemaCatalog(signal);
+    },
+    async getThreadSnapshot(threadId, signal) {
+      return fetchThreadSnapshot(threadId, signal);
     },
   };
 }

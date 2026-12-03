@@ -120,4 +120,73 @@ describe("QueryGuard Studio App integration", () => {
       { timeout: 3000 },
     );
   });
+
+  it("auto-selects Live API when llm_configured is true and hydrates pending interrupt from /api/threads", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/health") {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                status: "ok",
+                service: "queryguard-backend",
+                environment: "development",
+                llm_model: "gemini-2.5-flash",
+                llm_configured: true,
+                langsmith_enabled: false,
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        if (url === "/api/schema") {
+          return Promise.resolve(
+            new Response(JSON.stringify([]), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+          );
+        }
+        if (url.startsWith("/api/threads/")) {
+          const threadId = url.replace("/api/threads/", "");
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                threadId,
+                exists: true,
+                pendingInterrupt: {
+                  interruptId: "srv_call_102",
+                  toolName: "execute_write_sql",
+                  sql: "UPDATE orders SET ord_st_cd = 'CANCELLED' WHERE ord_id = 102;",
+                  summary: "Review and approve this database write operation before execution.",
+                },
+                activeSql: {
+                  sql: "UPDATE orders SET ord_st_cd = 'CANCELLED' WHERE ord_id = 102;",
+                  kind: "write",
+                  attempt: 1,
+                  maxAttempts: 3,
+                  status: "pending",
+                },
+                activeResult: null,
+                messageCount: 3,
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        return Promise.resolve(new Response(null, { status: 404 }));
+      }),
+    );
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /^Approve$/i })).toBeInTheDocument();
+    });
+    expect(
+      screen.getByText(/UPDATE orders SET ord_st_cd = 'CANCELLED' WHERE ord_id = 102;/i),
+    ).toBeInTheDocument();
+  });
 });

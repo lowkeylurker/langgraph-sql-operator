@@ -2,9 +2,33 @@ import { fetchEventSource } from "@microsoft/fetch-event-source";
 import { parseAgentStreamEvent, type AgentStreamEvent } from "./types";
 
 export class FatalSseError extends Error {
-  constructor(message: string) {
+  readonly status?: number;
+
+  constructor(message: string, status?: number) {
     super(message);
     this.name = "FatalSseError";
+    this.status = status;
+  }
+}
+
+async function extractErrorDetail(response: Response): Promise<string> {
+  try {
+    const text = await response.text();
+    if (!text) {
+      return `Stream request failed with HTTP ${response.status}`;
+    }
+    const parsed: unknown = JSON.parse(text);
+    if (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      "detail" in parsed &&
+      typeof (parsed as { detail: unknown }).detail === "string"
+    ) {
+      return (parsed as { detail: string }).detail;
+    }
+    return text;
+  } catch {
+    return `Stream request failed with HTTP ${response.status}`;
   }
 }
 
@@ -25,7 +49,8 @@ export async function postSseStream(params: {
     openWhenHidden: true,
     async onopen(response) {
       if (!response.ok) {
-        throw new FatalSseError(`Stream request failed with HTTP ${response.status}`);
+        const detail = await extractErrorDetail(response);
+        throw new FatalSseError(detail, response.status);
       }
     },
     onmessage(message) {

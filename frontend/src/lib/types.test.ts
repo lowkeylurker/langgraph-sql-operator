@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseAgentStreamEvent, parseHealthStatus } from "./types";
+import { parseAgentStreamEvent, parseHealthStatus, parseThreadSnapshot } from "./types";
 
 describe("parseHealthStatus", () => {
   it("parses valid backend health response", () => {
@@ -48,5 +48,38 @@ describe("parseAgentStreamEvent", () => {
 
   it("rejects unknown SSE event types", () => {
     expect(() => parseAgentStreamEvent({ type: "unknown_event" })).toThrow(/Unknown SSE event/i);
+  });
+});
+
+describe("parseThreadSnapshot", () => {
+  it("parses valid backend thread snapshot payload", () => {
+    const parsed = parseThreadSnapshot({
+      threadId: "thr_123",
+      exists: true,
+      pendingInterrupt: {
+        interruptId: "call_1",
+        toolName: "execute_write_sql",
+        sql: "UPDATE orders SET ord_st_cd = 'CANCELLED' WHERE ord_id = 102",
+        summary: "Review write SQL",
+      },
+      activeSql: {
+        sql: "UPDATE orders SET ord_st_cd = 'CANCELLED' WHERE ord_id = 102",
+        kind: "write",
+        attempt: 1,
+        maxAttempts: 3,
+        status: "pending",
+      },
+      activeResult: null,
+      messageCount: 2,
+    });
+
+    expect(parsed.threadId).toBe("thr_123");
+    expect(parsed.exists).toBe(true);
+    expect(parsed.pendingInterrupt?.interruptId).toBe("call_1");
+    expect(parsed.activeSql?.kind).toBe("write");
+  });
+
+  it("rejects malformed thread snapshot payload", () => {
+    expect(() => parseThreadSnapshot({ threadId: 123 })).toThrow(/Invalid thread snapshot/i);
   });
 });

@@ -89,6 +89,15 @@ export interface ThreadStore {
   threads: ThreadSession[];
 }
 
+export interface ThreadSnapshot {
+  threadId: string;
+  exists: boolean;
+  pendingInterrupt: HitlInterrupt | null;
+  activeSql: SqlStatementMeta | null;
+  activeResult: QueryResultData | null;
+  messageCount: number;
+}
+
 export interface SchemaColumn {
   name: string;
   type: string;
@@ -195,4 +204,91 @@ export function parseAgentStreamEvent(raw: unknown): AgentStreamEvent {
     default:
       throw new Error(`Unknown SSE event type: ${raw.type}`);
   }
+}
+
+function parseOptionalHitlInterrupt(raw: unknown): HitlInterrupt | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  if (
+    !isRecord(raw) ||
+    typeof raw.interruptId !== "string" ||
+    raw.toolName !== "execute_write_sql" ||
+    typeof raw.sql !== "string" ||
+    typeof raw.summary !== "string"
+  ) {
+    throw new Error("Invalid thread snapshot: malformed pendingInterrupt");
+  }
+  return {
+    interruptId: raw.interruptId,
+    toolName: raw.toolName,
+    sql: raw.sql,
+    summary: raw.summary,
+  };
+}
+
+function parseOptionalSqlMeta(raw: unknown): SqlStatementMeta | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  if (
+    !isRecord(raw) ||
+    typeof raw.sql !== "string" ||
+    (raw.kind !== "read" && raw.kind !== "write") ||
+    typeof raw.attempt !== "number" ||
+    typeof raw.maxAttempts !== "number" ||
+    (raw.status !== "pending" &&
+      raw.status !== "executed" &&
+      raw.status !== "error" &&
+      raw.status !== "aborted")
+  ) {
+    throw new Error("Invalid thread snapshot: malformed activeSql");
+  }
+  return {
+    sql: raw.sql,
+    kind: raw.kind,
+    attempt: raw.attempt,
+    maxAttempts: raw.maxAttempts,
+    status: raw.status,
+  };
+}
+
+function parseOptionalQueryResult(raw: unknown): QueryResultData | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  if (
+    !isRecord(raw) ||
+    !Array.isArray(raw.columns) ||
+    !Array.isArray(raw.rows) ||
+    typeof raw.rowCount !== "number"
+  ) {
+    throw new Error("Invalid thread snapshot: malformed activeResult");
+  }
+  return {
+    columns: raw.columns as string[],
+    rows: raw.rows as Array<Record<string, CellValue>>,
+    rowCount: raw.rowCount,
+    executionMs: typeof raw.executionMs === "number" ? raw.executionMs : undefined,
+  };
+}
+
+export function parseThreadSnapshot(raw: unknown): ThreadSnapshot {
+  if (
+    !isRecord(raw) ||
+    typeof raw.threadId !== "string" ||
+    typeof raw.exists !== "boolean" ||
+    typeof raw.messageCount !== "number"
+  ) {
+    throw new Error("Invalid thread snapshot received from backend");
+  }
+
+  return {
+    threadId: raw.threadId,
+    exists: raw.exists,
+    pendingInterrupt: parseOptionalHitlInterrupt(raw.pendingInterrupt),
+    activeSql: parseOptionalSqlMeta(raw.activeSql),
+    activeResult: parseOptionalQueryResult(raw.activeResult),
+    messageCount: raw.messageCount,
+  };
 }

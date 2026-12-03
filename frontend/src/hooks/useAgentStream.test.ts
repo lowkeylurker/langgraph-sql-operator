@@ -1,7 +1,9 @@
 import { act, renderHook } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createMockAgentTransport } from "../lib/mockAgentTransport";
+import { FatalSseError } from "../lib/sseClient";
 import { createNewThread } from "../lib/storage";
+import type { AgentTransport } from "../lib/transport";
 import type { ThreadSession } from "../lib/types";
 import { useAgentStream } from "./useAgentStream";
 
@@ -79,5 +81,60 @@ describe("useAgentStream", () => {
     const finalized = getCurrent();
     expect(finalized.pendingInterrupt).toBeNull();
     expect(finalized.messages[finalized.messages.length - 1]?.hitlOutcome).toBe("approved");
+  });
+
+  it("preserves pendingInterrupt and ApprovalCard when edit_approve fails with HTTP 400", async () => {
+    const interrupt = {
+      interruptId: "call_write_1",
+      toolName: "execute_write_sql" as const,
+      sql: "UPDATE orders SET ord_st_cd = 'CANCELLED' WHERE ord_id = 102",
+      summary: "Cancel order #102",
+    };
+    const initial: ThreadSession = {
+      ...createNewThread(),
+      pendingInterrupt: interrupt,
+      messages: [
+        {
+          id: "ast_1",
+          role: "assistant",
+          content: "",
+          createdAt: 1000,
+          interrupt,
+        },
+      ],
+    };
+    const { getCurrent, updateThread } = makeUpdater(initial);
+    const rejectingTransport: AgentTransport = {
+      mode: "live",
+      streamTurn: vi.fn(),
+      resumeInterrupt: vi
+        .fn()
+        .mockRejectedValue(
+          new FatalSseError("Invalid write SQL: Forbidden keyword 'DROP'", 400),
+        ),
+      getSchemaCatalog: vi.fn().mockResolvedValue([]),
+    };
+
+    const { result } = renderHook(() =>
+      useAgentStream({
+        activeThread: initial,
+        transport: rejectingTransport,
+        updateThread,
+      }),
+    );
+
+    await act(async () => {
+      await result.current.resolveInterrupt(interrupt.interruptId, {
+        action: "edit_approve",
+        editedSql: "DROP TABLE orders",
+      });
+    });
+
+    expect(result.current.runState.kind).toBe("awaiting_approval");
+    const afterFailure = getCurrent();
+    expect(afterFailure.pendingInterrupt).toEqual(interrupt);
+    expect(afterFailure.messages).toHaveLength(1);
+    expect(afterFailure.messages[0].hitlOutcome).toBeUndefined();
+    expect(afterFailure.messages[0].errorMessage).toMatch(/Forbidden keyword 'DROP'/i);
   });
 });

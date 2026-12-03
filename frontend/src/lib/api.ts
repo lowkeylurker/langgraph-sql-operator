@@ -1,5 +1,11 @@
 import { SCHEMA_CATALOG } from "./schemaCatalog";
-import { parseHealthStatus, type HealthStatus, type SchemaTable } from "./types";
+import {
+  parseHealthStatus,
+  parseThreadSnapshot,
+  type HealthStatus,
+  type SchemaTable,
+  type ThreadSnapshot,
+} from "./types";
 
 export type { HealthStatus };
 
@@ -22,6 +28,18 @@ export async function fetchLiveSchemaCatalog(signal?: AbortSignal): Promise<Sche
     throw new Error("Invalid schema catalog response");
   }
   return data as SchemaTable[];
+}
+
+export async function fetchThreadSnapshot(
+  threadId: string,
+  signal?: AbortSignal,
+): Promise<ThreadSnapshot> {
+  const response = await fetch(`/api/threads/${encodeURIComponent(threadId)}`, { signal });
+  if (!response.ok) {
+    throw new Error(`Thread snapshot failed with HTTP ${response.status}`);
+  }
+  const data: unknown = await response.json();
+  return parseThreadSnapshot(data);
 }
 
 export function getFallbackSchemaCatalog(): SchemaTable[] {

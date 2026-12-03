@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { FatalSseError } from "../lib/sseClient";
 import type { AgentTransport } from "../lib/transport";
 import type {
   AgentRunState,
@@ -245,6 +246,10 @@ export function useAgentStream({
       const controller = new AbortController();
       abortRef.current = controller;
 
+      const previousInterrupt =
+        activeThread.pendingInterrupt?.interruptId === interruptId
+          ? activeThread.pendingInterrupt
+          : null;
       const assistantMsgId = makeMessageId("ast_res");
       const resumeMsg: ChatMessage = {
         id: assistantMsgId,
@@ -255,22 +260,39 @@ export function useAgentStream({
         hitlOutcome: outcomeFromDecision(decision),
       };
 
+      // Clear any previous inline validation error on the approval message before retrying.
       updateThread(currentThreadId, (prev) => ({
         ...prev,
-        pendingInterrupt: null,
-        updatedAt: Date.now(),
-        messages: [
-          ...prev.messages.map((msg) =>
-            msg.interrupt?.interruptId === interruptId
-              ? { ...msg, hitlOutcome: outcomeFromDecision(decision) }
-              : msg,
-          ),
-          resumeMsg,
-        ],
+        messages: prev.messages.map((msg) =>
+          msg.interrupt?.interruptId === interruptId ? { ...msg, errorMessage: undefined } : msg,
+        ),
       }));
 
       setRunState({ kind: "streaming", startedAt: Date.now() });
+
+      let committed = false;
+      let pausedForApproval = false;
       let errored = false;
+
+      const commitResumeStart = () => {
+        if (committed) {
+          return;
+        }
+        committed = true;
+        updateThread(currentThreadId, (prev) => ({
+          ...prev,
+          pendingInterrupt: null,
+          updatedAt: Date.now(),
+          messages: [
+            ...prev.messages.map((msg) =>
+              msg.interrupt?.interruptId === interruptId
+                ? { ...msg, hitlOutcome: outcomeFromDecision(decision), errorMessage: undefined }
+                : msg,
+            ),
+            resumeMsg,
+          ],
+        }));
+      };
 
       try {
         await transport.resumeInterrupt({
@@ -279,12 +301,15 @@ export function useAgentStream({
           decision,
           signal: controller.signal,
           onEvent: (event) => {
+            commitResumeStart();
             const outcome = applyStreamEvent(currentThreadId, assistantMsgId, event);
+            if (outcome === "interrupt") pausedForApproval = true;
             if (outcome === "error") errored = true;
           },
         });
 
-        if (!errored && !controller.signal.aborted) {
+        commitResumeStart();
+        if (!pausedForApproval && !errored && !controller.signal.aborted) {
           setRunState({ kind: "idle" });
         }
       } catch (error) {
@@ -292,20 +317,52 @@ export function useAgentStream({
           return;
         }
         const message = error instanceof Error ? error.message : "Failed to resume execution";
-        updateThread(currentThreadId, (prev) => ({
-          ...prev,
-          messages: prev.messages.map((msg) =>
-            msg.id === assistantMsgId ? { ...msg, errorMessage: message } : msg,
-          ),
-        }));
-        setRunState({ kind: "error", message });
+        const isStaleInterruptConflict =
+          error instanceof FatalSseError &&
+          error.status === 409 &&
+          /no active interrupt/i.test(error.message);
+
+        if (!committed && previousInterrupt && !isStaleInterruptConflict) {
+          updateThread(currentThreadId, (prev) => ({
+            ...prev,
+            pendingInterrupt: previousInterrupt,
+            messages: prev.messages.map((msg) =>
+              msg.interrupt?.interruptId === interruptId ? { ...msg, errorMessage: message } : msg,
+            ),
+          }));
+          setRunState({ kind: "awaiting_approval", interrupt: previousInterrupt });
+        } else if (!committed) {
+          updateThread(currentThreadId, (prev) => ({
+            ...prev,
+            pendingInterrupt: null,
+            messages: prev.messages.map((msg) =>
+              msg.interrupt?.interruptId === interruptId ? { ...msg, errorMessage: message } : msg,
+            ),
+          }));
+          setRunState({ kind: "error", message });
+        } else {
+          updateThread(currentThreadId, (prev) => ({
+            ...prev,
+            messages: prev.messages.map((msg) =>
+              msg.id === assistantMsgId ? { ...msg, errorMessage: message } : msg,
+            ),
+          }));
+          setRunState({ kind: "error", message });
+        }
       } finally {
         if (abortRef.current === controller) {
           abortRef.current = null;
         }
       }
     },
-    [applyStreamEvent, currentThreadId, runState.kind, transport, updateThread],
+    [
+      activeThread.pendingInterrupt,
+      applyStreamEvent,
+      currentThreadId,
+      runState.kind,
+      transport,
+      updateThread,
+    ],
   );
 
   return {

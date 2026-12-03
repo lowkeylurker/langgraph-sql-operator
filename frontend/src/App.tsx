@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChatPane } from "./components/ChatPane";
 import { StudioCanvas } from "./components/StudioCanvas";
 import { StudioHeader, type HealthCheckState } from "./components/StudioHeader";
@@ -9,21 +9,52 @@ import { fetchHealth, getFallbackSchemaCatalog } from "./lib/api";
 import { createAgentTransport } from "./lib/transport";
 import type { ChatMessage, SchemaTable, StudioTab, TransportMode } from "./lib/types";
 
+const TRANSPORT_STORAGE_KEY = "qg-transport-mode";
+
+function readStoredTransportMode(): TransportMode | null {
+  try {
+    const raw = localStorage.getItem(TRANSPORT_STORAGE_KEY);
+    if (raw === "demo" || raw === "live") {
+      return raw;
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return null;
+}
+
 export default function App() {
   const { themeMode, toggleTheme } = useThemeMode();
   const { threads, activeThread, selectThread, startNewThread, updateThread } = useThreadSession();
 
-  const [transportMode, setTransportMode] = useState<TransportMode>("demo");
+  const initialStoredMode = useMemo(readStoredTransportMode, []);
+  const userChoseTransportRef = useRef<boolean>(initialStoredMode !== null);
+  const [transportMode, setTransportMode] = useState<TransportMode>(initialStoredMode ?? "demo");
   const [activeTab, setActiveTab] = useState<StudioTab>("data");
   const [health, setHealth] = useState<HealthCheckState>({ kind: "loading" });
   const [schemaTables, setSchemaTables] = useState<SchemaTable[]>(getFallbackSchemaCatalog);
 
   const transport = useMemo(() => createAgentTransport(transportMode), [transportMode]);
 
+  const handleChangeTransport = useCallback((mode: TransportMode) => {
+    userChoseTransportRef.current = true;
+    try {
+      localStorage.setItem(TRANSPORT_STORAGE_KEY, mode);
+    } catch {
+      // Ignore storage write errors
+    }
+    setTransportMode(mode);
+  }, []);
+
   useEffect(() => {
     const controller = new AbortController();
     fetchHealth(controller.signal)
-      .then((data) => setHealth({ kind: "connected", data }))
+      .then((data) => {
+        setHealth({ kind: "connected", data });
+        if (data.llm_configured && !userChoseTransportRef.current) {
+          setTransportMode("live");
+        }
+      })
       .catch((error: unknown) => {
         if (error instanceof DOMException && error.name === "AbortError") {
           return;
@@ -59,6 +90,65 @@ export default function App() {
     return () => controller.abort();
   }, [transport, transportMode]);
 
+  useEffect(() => {
+    if (transportMode !== "live" || !transport.getThreadSnapshot) {
+      return;
+    }
+
+    const threadId = activeThread.threadId;
+    const controller = new AbortController();
+
+    transport
+      .getThreadSnapshot(threadId, controller.signal)
+      .then((snapshot) => {
+        if (!snapshot) {
+          return;
+        }
+        updateThread(threadId, (prev) => {
+          if (!snapshot.exists) {
+            if (prev.pendingInterrupt === null) {
+              return prev;
+            }
+            return { ...prev, pendingInterrupt: null };
+          }
+
+          let nextMessages = prev.messages;
+          if (snapshot.pendingInterrupt) {
+            const hasInterruptMsg = prev.messages.some(
+              (msg) => msg.interrupt?.interruptId === snapshot.pendingInterrupt?.interruptId,
+            );
+            if (!hasInterruptMsg) {
+              nextMessages = [
+                ...prev.messages,
+                {
+                  id: `ast_sync_${snapshot.pendingInterrupt.interruptId}`,
+                  role: "assistant",
+                  content: "",
+                  createdAt: Date.now(),
+                  interrupt: snapshot.pendingInterrupt,
+                },
+              ];
+            }
+          }
+
+          return {
+            ...prev,
+            messages: nextMessages,
+            pendingInterrupt: snapshot.pendingInterrupt,
+            activeSql: snapshot.activeSql ?? prev.activeSql,
+            activeResult: snapshot.activeResult ?? prev.activeResult,
+          };
+        });
+      })
+      .catch((error: unknown) => {
+        if (error instanceof DOMException && error.name === "AbortError") {
+          return;
+        }
+      });
+
+    return () => controller.abort();
+  }, [activeThread.threadId, transport, transportMode, updateThread]);
+
   const { runState, sendPrompt, resolveInterrupt, cancelStream } = useAgentStream({
     activeThread,
     transport,
@@ -90,7 +180,7 @@ export default function App() {
         themeMode={themeMode}
         onToggleTheme={toggleTheme}
         transportMode={transportMode}
-        onChangeTransport={setTransportMode}
+        onChangeTransport={handleChangeTransport}
         health={health}
       />
 

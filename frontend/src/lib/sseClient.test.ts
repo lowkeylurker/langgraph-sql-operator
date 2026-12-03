@@ -43,19 +43,34 @@ describe("postSseStream", () => {
     expect(received).toEqual(["Hello"]);
   });
 
-  it("throws FatalSseError when onopen receives non-OK HTTP status", async () => {
+  it("throws FatalSseError with backend detail and status when onopen receives non-OK HTTP status", async () => {
     const mockedFetchEventSource = vi.mocked(fetchEventSource);
     mockedFetchEventSource.mockImplementation(async (_url, options) => {
-      await options.onopen?.(new Response(null, { status: 404 }));
+      await options.onopen?.(
+        new Response(
+          JSON.stringify({ detail: "Invalid write SQL: Forbidden keyword 'DROP'" }),
+          { status: 400, headers: { "Content-Type": "application/json" } },
+        ),
+      );
     });
 
-    await expect(
-      postSseStream({
-        url: "/api/chat/stream",
+    let caught: unknown;
+    try {
+      await postSseStream({
+        url: "/api/chat/resume",
         body: {},
         signal: new AbortController().signal,
         onEvent: () => undefined,
-      }),
-    ).rejects.toBeInstanceOf(FatalSseError);
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(FatalSseError);
+    expect(caught).toMatchObject({
+      name: "FatalSseError",
+      status: 400,
+      message: "Invalid write SQL: Forbidden keyword 'DROP'",
+    });
   });
 });
