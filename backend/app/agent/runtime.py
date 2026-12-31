@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import RunnableLambda
 from langchain_google_genai import ChatGoogleGenerativeAI
@@ -16,11 +16,13 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph.state import CompiledStateGraph
 
 from app.agent.graph import build_agent_graph
-from app.agent.state import RouteDecision, extract_text_content
+from app.agent.prompts import EDIT_REVIEW_SYSTEM_PROMPT
+from app.agent.state import EditReviewDecision, RouteDecision, extract_text_content
 from app.core.config import Settings
 from app.db.guardrails import SqlGuardrailError, validate_write_sql
 
 logger = logging.getLogger(__name__)
+DEFAULT_INTERRUPT_SUMMARY = "Review and approve this database write operation before execution."
 
 
 class _NoopChatModel(BaseChatModel):
@@ -63,12 +65,24 @@ class InvalidResumeEditError(ValueError):
 
 
 @dataclass(frozen=True)
+class PendingEditReview:
+    """Deferred business-rule review context streamed over SSE during edit_approve."""
+
+    interrupt_id: str
+    original_sql: str
+    edited_sql: str
+    messages: tuple[BaseMessage, ...]
+
+
+@dataclass(frozen=True)
 class PreparedResume:
     """Validated HITL resume state along with the thread's concurrency lease token."""
 
     graph: CompiledStateGraph
     config: dict[str, Any]
     lease_token: str
+    pending_edit_review: PendingEditReview | None = None
+    pending_write_sql: str | None = None
 
 
 _STREAMABLE_ANSWER_NODES = frozenset({"sql_agent", "chitchat_respond"})
@@ -292,7 +306,7 @@ class AgentRuntime:
                     "interruptId": str(tc["id"]),
                     "toolName": "execute_write_sql",
                     "sql": _extract_tool_sql(tc),
-                    "summary": "Review and approve this database write operation before execution.",
+                    "summary": DEFAULT_INTERRUPT_SUMMARY,
                 }
         return None
 
@@ -393,6 +407,39 @@ class AgentRuntime:
             if own_lease is not None:
                 await self.release_thread(thread_id, own_lease)
 
+    async def _review_edited_sql(
+        self,
+        messages: list[BaseMessage] | tuple[BaseMessage, ...],
+        original_sql: str,
+        edited_sql: str,
+    ) -> EditReviewDecision | None:
+        llm = self._resolve_llm()
+        if llm is None:
+            return None
+        user_request = next(
+            (
+                extract_text_content(msg.content)
+                for msg in reversed(messages)
+                if isinstance(msg, HumanMessage)
+            ),
+            "",
+        )
+        reviewer = llm.with_structured_output(EditReviewDecision)
+        review_prompt = (
+            f"User request: {user_request or '(not available)'}\n"
+            f"Original proposed SQL: {original_sql}\n"
+            f"Operator edited SQL: {edited_sql}"
+        )
+        decision = await reviewer.ainvoke(
+            [
+                SystemMessage(content=EDIT_REVIEW_SYSTEM_PROMPT),
+                HumanMessage(content=review_prompt),
+            ]
+        )
+        if isinstance(decision, EditReviewDecision):
+            return decision
+        return None
+
     async def prepare_resume(
         self,
         *,
@@ -422,7 +469,12 @@ class AgentRuntime:
 
             last_ai_msg = snapshot.values["messages"][-1]
             if action == "approve":
-                return PreparedResume(graph=graph, config=config, lease_token=lease_token)
+                return PreparedResume(
+                    graph=graph,
+                    config=config,
+                    lease_token=lease_token,
+                    pending_write_sql=pending["sql"],
+                )
 
             if action == "edit_approve":
                 if not edited_sql or not edited_sql.strip():
@@ -432,6 +484,7 @@ class AgentRuntime:
                 except SqlGuardrailError as exc:
                     raise InvalidResumeEditError(f"Invalid write SQL: {exc}") from exc
 
+                original_sql = pending["sql"]
                 updated_tool_calls = [
                     {**tc, "args": {"sql": normalized_sql}} if tc["id"] == interrupt_id else tc
                     for tc in last_ai_msg.tool_calls
@@ -447,7 +500,18 @@ class AgentRuntime:
                         "last_sql_attempt": 1,
                     },
                 )
-                return PreparedResume(graph=graph, config=config, lease_token=lease_token)
+                return PreparedResume(
+                    graph=graph,
+                    config=config,
+                    lease_token=lease_token,
+                    pending_edit_review=PendingEditReview(
+                        interrupt_id=interrupt_id,
+                        original_sql=original_sql,
+                        edited_sql=normalized_sql,
+                        messages=tuple(snapshot.values.get("messages", [])),
+                    ),
+                    pending_write_sql=normalized_sql,
+                )
 
             # action == "reject"
             rejection_msg = ToolMessage(
@@ -495,16 +559,86 @@ class AgentRuntime:
                         "aborted",
                     )
 
+            if action == "edit_approve" and prepared.pending_edit_review is not None:
+                review_ctx = prepared.pending_edit_review
+                review_step_id = f"review_edited_write_{uuid.uuid4().hex[:8]}"
+                yield _step_event(
+                    "review_edited_write",
+                    "Reviewing edited SQL against request & business rules",
+                    "running",
+                    step_id=review_step_id,
+                    sql=review_ctx.edited_sql,
+                )
+                review_decision = await self._review_edited_sql(
+                    review_ctx.messages,
+                    review_ctx.original_sql,
+                    review_ctx.edited_sql,
+                )
+                if review_decision is not None and review_decision.needs_confirmation:
+                    summary = review_decision.reason.strip() or DEFAULT_INTERRUPT_SUMMARY
+                    yield _sql_meta_event(
+                        review_ctx.edited_sql,
+                        "write",
+                        1,
+                        self.settings.max_sql_retries,
+                        "pending",
+                    )
+                    yield _step_event(
+                        "review_edited_write",
+                        "Edited SQL requires re-confirmation",
+                        "warn",
+                        step_id=review_step_id,
+                        sql=review_ctx.edited_sql,
+                    )
+                    yield {
+                        "type": "hitl_interrupt",
+                        "interrupt": {
+                            "interruptId": review_ctx.interrupt_id,
+                            "toolName": "execute_write_sql",
+                            "sql": review_ctx.edited_sql,
+                            "summary": summary,
+                        },
+                    }
+                    return
+                if review_decision is not None:
+                    yield _step_event(
+                        "review_edited_write",
+                        "Edited SQL passed intent & business-rule review",
+                        "done",
+                        step_id=review_step_id,
+                        detail=review_decision.reason.strip() or None,
+                    )
+                else:
+                    yield _step_event(
+                        "review_edited_write",
+                        "Edited SQL passed guardrail checks",
+                        "done",
+                        step_id=review_step_id,
+                    )
+
             yield _step_event(
                 "hitl_gate",
                 f"Operator decision received ({action})",
                 "warn" if action == "reject" else "done",
             )
+
+            write_step_id: str | None = None
+            if action in ("approve", "edit_approve") and prepared.pending_write_sql is not None:
+                write_step_id = f"execute_write_sql_{uuid.uuid4().hex[:8]}"
+                yield _step_event(
+                    "execute_write_sql",
+                    "Executing approved write operation",
+                    "running",
+                    step_id=write_step_id,
+                    sql=prepared.pending_write_sql,
+                )
+
             async for event in self._consume_graph_stream(
                 prepared.graph,
                 None,
                 prepared.config,
                 is_disconnected,
+                write_step_id=write_step_id,
             ):
                 yield event
         finally:
@@ -518,6 +652,7 @@ class AgentRuntime:
         is_disconnected: Any,
         *,
         intent_step_id: str | None = None,
+        write_step_id: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         max_attempts = self.settings.max_sql_retries
         tool_sql_by_id: dict[str, str] = {}
@@ -566,6 +701,7 @@ class AgentRuntime:
                         max_attempts,
                         tool_sql_by_id=tool_sql_by_id,
                         intent_step_id=intent_step_id,
+                        write_step_id=write_step_id,
                         skip_answer_delta=skip_answer_delta,
                     ):
                         yield sse_evt
@@ -601,6 +737,7 @@ class AgentRuntime:
         *,
         tool_sql_by_id: dict[str, str] | None = None,
         intent_step_id: str | None = None,
+        write_step_id: str | None = None,
         skip_answer_delta: bool = False,
     ) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = []
@@ -813,6 +950,7 @@ class AgentRuntime:
                         "execute_write_sql",
                         "Write query rejected or failed",
                         "error",
+                        step_id=write_step_id,
                         sql=sql_str,
                         error_message=err,
                     )
@@ -824,6 +962,7 @@ class AgentRuntime:
                         "execute_write_sql",
                         "Executed approved write operation",
                         "done",
+                        step_id=write_step_id,
                         sql=sql_str,
                     )
                 )

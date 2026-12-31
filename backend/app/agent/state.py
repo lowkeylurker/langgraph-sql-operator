@@ -18,6 +18,22 @@ class RouteDecision(BaseModel):
     reason: str = Field(description="Brief one-sentence explanation for observability.")
 
 
+class EditReviewDecision(BaseModel):
+    needs_confirmation: bool = Field(
+        description=(
+            "True when the operator-edited write SQL diverges from the original user request, "
+            "uses suspicious or invalid business values, omits a targeted WHERE clause, or "
+            "creates unintended broad mutation risk. False when the edit stays aligned and safe."
+        )
+    )
+    reason: str = Field(
+        description=(
+            "Brief one-sentence explanation shown directly in the HITL approval card "
+            "when confirmation is required."
+        )
+    )
+
+
 class AgentState(TypedDict):
     messages: Annotated[list[AnyMessage], add_messages]
     intent: Literal["chitchat_or_out_of_scope", "database_task"] | None

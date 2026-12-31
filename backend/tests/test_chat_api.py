@@ -1004,3 +1004,139 @@ async def test_edit_approve_preserves_ai_message_metadata(tmp_path: Path):
         ]
         assert edited_ai_msgs
         assert edited_ai_msgs[0].response_metadata.get("model") == "gemini-test"
+
+
+def test_edit_approve_raises_hitl_with_reason_when_review_flags_divergence(tmp_path: Path):
+    from app.agent.state import EditReviewDecision
+
+    class ReviewAwareChatModel(BaseChatModel):
+        @property
+        def _llm_type(self) -> str:
+            return "review-aware-chat"
+
+        def _generate(
+            self,
+            messages: list[BaseMessage],
+            stop: list[str] | None = None,
+            run_manager: Any = None,
+            **kwargs: Any,
+        ) -> ChatResult:
+            if any(m.type == "tool" for m in messages):
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content="Done."))])
+            return ChatResult(
+                generations=[
+                    ChatGeneration(
+                        message=AIMessage(
+                            content="",
+                            tool_calls=[
+                                {
+                                    "id": "tc_review_1",
+                                    "name": "execute_write_sql",
+                                    "args": {
+                                        "sql": (
+                                            "UPDATE orders SET ord_st_cd = 'CANCELLED' "
+                                            "WHERE ord_id = 102;"
+                                        )
+                                    },
+                                }
+                            ],
+                        )
+                    )
+                ]
+            )
+
+        def bind_tools(self, tools: Any, **kwargs: Any) -> "ReviewAwareChatModel":
+            return self
+
+        def with_structured_output(self, schema: Any, **kwargs: Any) -> Any:
+            if schema is EditReviewDecision:
+                return RunnableLambda(
+                    lambda _: EditReviewDecision(
+                        needs_confirmation=True,
+                        reason="Edited SQL removes WHERE clause and updates every order.",
+                    )
+                )
+            return RunnableLambda(
+                lambda _: RouteDecision(intent="database_task", reason="Write request.")
+            )
+
+    db_path = tmp_path / "business.db"
+    cp_path = tmp_path / "checkpoints.db"
+    seed_database(db_path)
+
+    settings = Settings(
+        _env_file=None,
+        google_api_key="test-key",
+        database_path=str(db_path),
+        checkpoint_database_path=str(cp_path),
+    )
+
+    with TestClient(create_app(settings=settings, llm=ReviewAwareChatModel())) as client:
+        stream_resp = client.post(
+            "/api/chat/stream",
+            json={"thread_id": "thr_edit_review", "message": "Cancel order #102"},
+        )
+        assert stream_resp.status_code == 200
+        interrupt_id = next(
+            e for e in _parse_sse_events(stream_resp.text) if e["type"] == "hitl_interrupt"
+        )["interrupt"]["interruptId"]
+
+        edit_resp = client.post(
+            "/api/chat/resume",
+            json={
+                "thread_id": "thr_edit_review",
+                "interrupt_id": interrupt_id,
+                "action": "edit_approve",
+                "editedSql": "UPDATE orders SET ord_st_cd = 'CANCELLED';",
+            },
+        )
+        assert edit_resp.status_code == 200
+        edit_events = _parse_sse_events(edit_resp.text)
+
+        review_steps = [
+            e["step"]
+            for e in edit_events
+            if e["type"] == "thinking_step" and e["step"]["node"] == "review_edited_write"
+        ]
+        assert len(review_steps) == 2
+        assert review_steps[0]["status"] == "running"
+        assert review_steps[1]["status"] == "warn"
+        assert review_steps[0]["id"] == review_steps[1]["id"]
+        reinterrupt = next(e for e in edit_events if e["type"] == "hitl_interrupt")["interrupt"]
+        assert reinterrupt["sql"] == "UPDATE orders SET ord_st_cd = 'CANCELLED';"
+        assert reinterrupt["summary"] == "Edited SQL removes WHERE clause and updates every order."
+
+        # Database must remain untouched until operator explicitly approves.
+        check_before = execute_read_query(
+            db_path,
+            "SELECT COUNT(*) AS cnt FROM orders WHERE ord_st_cd != 'CANCELLED'",
+        )
+        assert check_before.rows[0]["cnt"] > 0
+
+        approve_resp = client.post(
+            "/api/chat/resume",
+            json={
+                "thread_id": "thr_edit_review",
+                "interrupt_id": reinterrupt["interruptId"],
+                "action": "approve",
+            },
+        )
+        assert approve_resp.status_code == 200
+        approve_events = _parse_sse_events(approve_resp.text)
+        assert approve_events[-1]["type"] == "done"
+
+        write_steps = [
+            e["step"]
+            for e in approve_events
+            if e["type"] == "thinking_step" and e["step"]["node"] == "execute_write_sql"
+        ]
+        assert len(write_steps) == 2
+        assert write_steps[0]["status"] == "running"
+        assert write_steps[1]["status"] == "done"
+        assert write_steps[0]["id"] == write_steps[1]["id"]
+
+        check_after = execute_read_query(
+            db_path,
+            "SELECT COUNT(*) AS cnt FROM orders WHERE ord_st_cd != 'CANCELLED'",
+        )
+        assert check_after.rows[0]["cnt"] == 0
