@@ -40,9 +40,8 @@ describe("StudioHeader", () => {
     expect(screen.getByText(/business\.db/i)).toBeInTheDocument();
     expect(screen.getByText(/API ok/i)).toBeInTheDocument();
 
-    fireEvent.change(screen.getByLabelText(/Active thread/i), {
-      target: { value: t2.threadId },
-    });
+    fireEvent.click(screen.getByLabelText(/Active thread/i));
+    fireEvent.click(screen.getByRole("option", { name: /Session Beta/i }));
     expect(onSelectThread).toHaveBeenCalledWith(t2.threadId);
 
     fireEvent.click(screen.getByRole("button", { name: /New thread/i }));

@@ -137,4 +137,72 @@ describe("useAgentStream", () => {
     expect(afterFailure.messages[0].hitlOutcome).toBeUndefined();
     expect(afterFailure.messages[0].errorMessage).toMatch(/Forbidden keyword 'DROP'/i);
   });
+
+  it("updates existing thinking_step in place when backend reuses the same step id", async () => {
+    const initial = createNewThread();
+    const { getCurrent, updateThread } = makeUpdater(initial);
+    const transport: AgentTransport = {
+      mode: "live",
+      streamTurn: vi.fn(async ({ onEvent }) => {
+        onEvent({
+          type: "thinking_step",
+          step: {
+            id: "intent_router_abc123",
+            node: "intent_router",
+            label: "Analyzing request intent",
+            status: "running",
+            timestamp: 1000,
+          },
+        });
+        onEvent({
+          type: "thinking_step",
+          step: {
+            id: "intent_router_abc123",
+            node: "intent_router",
+            label: "Classified intent as database_task",
+            status: "done",
+            timestamp: 1200,
+          },
+        });
+        onEvent({
+          type: "thinking_step",
+          step: {
+            id: "list_tables_def456",
+            node: "list_tables",
+            label: "Listed database tables",
+            status: "done",
+            timestamp: 1400,
+          },
+        });
+        onEvent({ type: "done" });
+      }),
+      resumeInterrupt: vi.fn(),
+      getSchemaCatalog: vi.fn().mockResolvedValue([]),
+    };
+
+    const { result } = renderHook(() =>
+      useAgentStream({
+        activeThread: initial,
+        transport,
+        updateThread,
+      }),
+    );
+
+    await act(async () => {
+      await result.current.sendPrompt("List tables");
+    });
+
+    const updated = getCurrent();
+    expect(updated.traceSteps).toHaveLength(2);
+    expect(updated.traceSteps[0]).toMatchObject({
+      id: "intent_router_abc123",
+      status: "done",
+      label: "Classified intent as database_task",
+    });
+    expect(updated.traceSteps[1].id).toBe("list_tables_def456");
+
+    const assistantMsg = updated.messages[1];
+    expect(assistantMsg.steps).toHaveLength(2);
+    expect(assistantMsg.steps?.[0].status).toBe("done");
+  });
 });

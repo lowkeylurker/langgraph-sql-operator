@@ -189,4 +189,25 @@ describe("QueryGuard Studio App integration", () => {
       screen.getByText(/UPDATE orders SET ord_st_cd = 'CANCELLED' WHERE ord_id = 102;/i),
     ).toBeInTheDocument();
   });
+
+  it("supports resizing the split columns via keyboard and resetting on double-click", () => {
+    render(<App />);
+
+    const divider = screen.getByRole("separator", { name: /Resize chat and studio panels/i });
+    expect(divider).toHaveAttribute("aria-valuenow", "40");
+
+    fireEvent.keyDown(divider, { key: "ArrowRight" });
+    expect(divider).toHaveAttribute("aria-valuenow", "42");
+    expect(localStorage.getItem("qg-split-pct")).toBe("42");
+
+    fireEvent.keyDown(divider, { key: "ArrowLeft" });
+    expect(divider).toHaveAttribute("aria-valuenow", "40");
+
+    fireEvent.keyDown(divider, { key: "End" });
+    expect(divider).toHaveAttribute("aria-valuenow", "65");
+
+    fireEvent.doubleClick(divider);
+    expect(divider).toHaveAttribute("aria-valuenow", "40");
+    expect(localStorage.getItem("qg-split-pct")).toBe("40");
+  });
 });

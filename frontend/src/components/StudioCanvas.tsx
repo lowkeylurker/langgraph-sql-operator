@@ -1,4 +1,4 @@
-import { Code2, Database, GitBranch, Table2 } from "lucide-react";
+import { BarChart3, Code2, Database, GitBranch, Table2 } from "lucide-react";
 import type {
   QueryResultData,
   SchemaTable,
@@ -8,6 +8,7 @@ import type {
 } from "../lib/types";
 import { GraphTraceView } from "./GraphTraceView";
 import { SchemaExplorer } from "./SchemaExplorer";
+import { SqlChartView } from "./SqlChartView";
 import { SqlCodeView } from "./SqlCodeView";
 import { SqlResultTable } from "./SqlResultTable";
 
@@ -40,6 +41,7 @@ export function StudioCanvas({
       icon: Table2,
       badge: activeResult ? String(activeResult.rowCount) : undefined,
     },
+    { id: "chart", label: "Chart", icon: BarChart3 },
     { id: "sql", label: "SQL Query", icon: Code2 },
     {
       id: "trace",
@@ -94,6 +96,7 @@ export function StudioCanvas({
 
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
         {activeTab === "data" && <SqlResultTable result={activeResult} />}
+        {activeTab === "chart" && <SqlChartView result={activeResult} />}
         {activeTab === "sql" && <SqlCodeView sqlMeta={activeSql} />}
         {activeTab === "trace" && <GraphTraceView steps={traceSteps} />}
         {activeTab === "schema" && <SchemaExplorer tables={schemaTables} />}

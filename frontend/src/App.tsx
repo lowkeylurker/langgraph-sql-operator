@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { ChatPane } from "./components/ChatPane";
 import { StudioCanvas } from "./components/StudioCanvas";
 import { StudioHeader, type HealthCheckState } from "./components/StudioHeader";
 import { useAgentStream } from "./hooks/useAgentStream";
+import { useSplitPane } from "./hooks/useSplitPane";
 import { useThemeMode } from "./hooks/useThemeMode";
 import { useThreadSession } from "./hooks/useThreadSession";
 import { fetchHealth, getFallbackSchemaCatalog } from "./lib/api";
@@ -26,6 +27,7 @@ function readStoredTransportMode(): TransportMode | null {
 export default function App() {
   const { themeMode, toggleTheme } = useThemeMode();
   const { threads, activeThread, selectThread, startNewThread, updateThread } = useThreadSession();
+  const { containerRef, leftPct, isDragging, dividerProps } = useSplitPane();
 
   const initialStoredMode = useMemo(readStoredTransportMode, []);
   const userChoseTransportRef = useRef<boolean>(initialStoredMode !== null);
@@ -184,7 +186,11 @@ export default function App() {
         health={health}
       />
 
-      <main className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[minmax(360px,40%)_1fr]">
+      <main
+        ref={containerRef}
+        style={{ "--split-left-pct": `${leftPct}%` } as CSSProperties}
+        className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[minmax(320px,var(--split-left-pct))_6px_minmax(0,1fr)]"
+      >
         <ChatPane
           messages={activeThread.messages}
           runState={runState}
@@ -193,6 +199,20 @@ export default function App() {
           onHitlDecision={(interruptId, decision) => void resolveInterrupt(interruptId, decision)}
           onInspectResult={handleInspectResult}
         />
+
+        <div
+          {...dividerProps}
+          className={`group hidden cursor-col-resize items-center justify-center bg-paper transition-colors focus-visible:bg-accent-soft lg:flex ${
+            isDragging ? "bg-accent-soft" : "hover:bg-accent-soft"
+          }`}
+        >
+          <span
+            aria-hidden="true"
+            className={`h-full w-px transition-colors ${
+              isDragging ? "w-0.5 bg-accent" : "bg-rule group-hover:w-0.5 group-hover:bg-accent"
+            }`}
+          />
+        </div>
 
         <StudioCanvas
           activeTab={activeTab}

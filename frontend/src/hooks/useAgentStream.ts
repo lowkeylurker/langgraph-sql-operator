@@ -6,6 +6,7 @@ import type {
   AgentStreamEvent,
   ChatMessage,
   HitlDecision,
+  ThinkingStep,
   ThreadSession,
 } from "../lib/types";
 
@@ -33,6 +34,14 @@ function outcomeFromDecision(decision: HitlDecision): "approved" | "rejected" | 
   if (decision.action === "reject") return "rejected";
   if (decision.action === "edit_approve") return "edited";
   return "approved";
+}
+
+function upsertThinkingStep(steps: ThinkingStep[], nextStep: ThinkingStep): ThinkingStep[] {
+  const existingIdx = steps.findIndex((step) => step.id === nextStep.id);
+  if (existingIdx === -1) {
+    return [...steps, nextStep];
+  }
+  return steps.map((step, idx) => (idx === existingIdx ? nextStep : step));
 }
 
 export function useAgentStream({
@@ -86,10 +95,10 @@ export function useAgentStream({
           updateThread(threadId, (prev) => ({
             ...prev,
             updatedAt: Date.now(),
-            traceSteps: [...prev.traceSteps, event.step],
+            traceSteps: upsertThinkingStep(prev.traceSteps, event.step),
             messages: prev.messages.map((msg) =>
               msg.id === assistantMsgId
-                ? { ...msg, steps: [...(msg.steps ?? []), event.step] }
+                ? { ...msg, steps: upsertThinkingStep(msg.steps ?? [], event.step) }
                 : msg,
             ),
           }));

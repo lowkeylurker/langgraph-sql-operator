@@ -31,4 +31,45 @@ describe("ThinkingSteps", () => {
     expect(screen.getByText(/no such column: status/i)).toBeInTheDocument();
     expect(screen.getByText(/Attempt 2 succeeded using ord_st_cd/i)).toBeInTheDocument();
   });
+
+  it("applies shimmer while running and transitions label when step completes", () => {
+    const { rerender } = render(
+      <ThinkingSteps
+        isStreaming={true}
+        steps={[
+          {
+            id: "intent_router_1",
+            node: "intent_router",
+            label: "Analyzing request intent",
+            status: "running",
+            timestamp: 1000,
+          },
+        ]}
+      />,
+    );
+
+    const runningLabel = screen.getByText("Analyzing request intent");
+    expect(runningLabel).toHaveClass("thinking-shimmer");
+    expect(runningLabel).toHaveClass("thinking-label-enter");
+
+    rerender(
+      <ThinkingSteps
+        isStreaming={true}
+        steps={[
+          {
+            id: "intent_router_1",
+            node: "intent_router",
+            label: "Classified intent as database_task",
+            status: "done",
+            timestamp: 1200,
+          },
+        ]}
+      />,
+    );
+
+    expect(screen.queryByText("Analyzing request intent")).not.toBeInTheDocument();
+    const doneLabel = screen.getByText("Classified intent as database_task");
+    expect(doneLabel).not.toHaveClass("thinking-shimmer");
+    expect(doneLabel).toHaveClass("thinking-label-enter");
+  });
 });

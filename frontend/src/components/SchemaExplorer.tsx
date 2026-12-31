@@ -1,5 +1,6 @@
 import { KeyRound, Table } from "lucide-react";
 import type { SchemaTable } from "../lib/types";
+import { Disclosure } from "./ui/Disclosure";
 
 interface SchemaExplorerProps {
   tables: SchemaTable[];
@@ -52,14 +53,19 @@ export function SchemaExplorer({ tables }: SchemaExplorerProps) {
           </div>
 
           {table.sampleRows.length > 0 && (
-            <details className="border-t border-rule bg-paper-2 px-3.5 py-2 text-xs">
-              <summary className="cursor-pointer font-medium text-ink-2">
-                Sample rows ({table.sampleRows.length}) &amp; DDL
-              </summary>
+            <Disclosure
+              className="border-t border-rule bg-paper-2 px-3.5 py-2 text-xs"
+              buttonClassName="font-medium text-ink-2 hover:text-ink"
+              summary={
+                <span>
+                  Sample rows ({table.sampleRows.length}) &amp; DDL
+                </span>
+              }
+            >
               <pre className="mt-2 overflow-x-auto rounded-control bg-code p-2.5 font-outlier text-[11px] text-code-text">
                 <code>{table.ddl}</code>
               </pre>
-            </details>
+            </Disclosure>
           )}
         </section>
       ))}

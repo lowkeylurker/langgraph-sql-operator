@@ -1,6 +1,6 @@
 export type ThemeMode = "light" | "dark";
 export type TransportMode = "demo" | "live";
-export type StudioTab = "data" | "sql" | "trace" | "schema";
+export type StudioTab = "data" | "chart" | "sql" | "trace" | "schema";
 
 export interface HealthStatus {
   status: "ok";

@@ -1,5 +1,6 @@
 import { Database, Moon, Plus, Sun } from "lucide-react";
 import type { HealthStatus, ThemeMode, ThreadSession, TransportMode } from "../lib/types";
+import { Select } from "./ui/Select";
 
 export type HealthCheckState =
   | { kind: "loading" }
@@ -50,22 +51,19 @@ export function StudioHeader({
 
       <div className="flex flex-wrap items-center gap-2">
         <div className="flex items-center gap-1.5">
-          <label htmlFor="qg-thread-select" className="sr-only">
-            Active thread
-          </label>
-          <select
+          <Select
             id="qg-thread-select"
-            aria-label="Active thread"
+            ariaLabel="Active thread"
             value={activeThreadId}
-            onChange={(event) => onSelectThread(event.target.value)}
-            className="min-h-9 max-w-52 rounded-control border border-rule bg-paper px-2.5 text-sm text-ink transition-colors hover:border-rule-2"
-          >
-            {threads.map((thread) => (
-              <option key={thread.threadId} value={thread.threadId}>
-                {thread.title} ({thread.threadId})
-              </option>
-            ))}
-          </select>
+            onChange={onSelectThread}
+            triggerClassName="max-w-52"
+            menuMinWidthClass="min-w-64"
+            options={threads.map((thread) => ({
+              value: thread.threadId,
+              label: thread.title,
+              hint: thread.threadId,
+            }))}
+          />
 
           <button
             type="button"

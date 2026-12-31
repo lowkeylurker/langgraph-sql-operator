@@ -1,5 +1,6 @@
-import { AlertTriangle, CheckCircle2, ChevronRight, Loader2, XCircle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Loader2, XCircle } from "lucide-react";
 import type { ThinkingStep } from "../lib/types";
+import { Disclosure } from "./ui/Disclosure";
 
 interface ThinkingStepsProps {
   steps: ThinkingStep[];
@@ -27,30 +28,22 @@ export function ThinkingSteps({ steps, isStreaming }: ThinkingStepsProps) {
   const hasRetryOrWarn = steps.some((step) => step.status === "warn" || step.status === "error");
 
   return (
-    <details
-      open={isStreaming || hasRetryOrWarn}
-      className="group rounded-control border border-rule bg-paper px-3 py-2 text-xs"
-    >
-      <summary className="flex cursor-pointer list-none items-center justify-between gap-2 font-medium text-ink-2 select-none">
-        <span className="inline-flex items-center gap-1.5">
-          <ChevronRight
-            className="h-3.5 w-3.5 text-muted transition-transform group-open:rotate-90"
-            aria-hidden="true"
-          />
-          <span>
-            Reasoning Trace ({steps.length} {steps.length === 1 ? "step" : "steps"})
-          </span>
+    <Disclosure
+      defaultOpen={isStreaming || hasRetryOrWarn}
+      className="rounded-control border border-rule bg-paper px-3 py-2 text-xs"
+      buttonClassName="font-medium text-ink-2 hover:text-ink"
+      summary={
+        <span>
+          Reasoning Trace ({steps.length} {steps.length === 1 ? "step" : "steps"})
         </span>
-        {isStreaming && (
-          <span className="font-outlier text-accent">Streaming…</span>
-        )}
-      </summary>
-
+      }
+      trailing={isStreaming ? <span className="font-outlier text-accent">Streaming…</span> : null}
+    >
       <ol className="mt-2.5 space-y-2 border-t border-rule pt-2.5">
         {steps.map((step) => (
-          <li key={step.id} className="space-y-1">
+          <li key={step.id} className="thinking-step-enter space-y-1">
             <div className="flex items-start gap-2">
-              <div className="mt-0.5">
+              <div key={step.status} className="thinking-icon-enter mt-0.5">
                 <StepIcon status={step.status} />
               </div>
               <div className="min-w-0 flex-1">
@@ -58,7 +51,16 @@ export function ThinkingSteps({ steps, isStreaming }: ThinkingStepsProps) {
                   <span className="rounded-control bg-paper-2 px-1.5 py-0.5 font-outlier text-[11px] text-muted">
                     {step.node}
                   </span>
-                  <span className="text-ink-2">{step.label}</span>
+                  <span
+                    key={`${step.status}-${step.label}`}
+                    className={
+                      step.status === "running"
+                        ? "thinking-label-enter thinking-shimmer font-medium"
+                        : "thinking-label-enter text-ink-2"
+                    }
+                  >
+                    {step.label}
+                  </span>
                 </div>
                 {step.detail && <p className="mt-0.5 text-muted">{step.detail}</p>}
                 {step.errorMessage && (
@@ -71,6 +73,6 @@ export function ThinkingSteps({ steps, isStreaming }: ThinkingStepsProps) {
           </li>
         ))}
       </ol>
-    </details>
+    </Disclosure>
   );
 }

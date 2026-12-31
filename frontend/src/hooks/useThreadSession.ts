@@ -1,9 +1,33 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createNewThread, loadThreadStore, saveThreadStore } from "../lib/storage";
 import type { ThreadSession, ThreadStore } from "../lib/types";
 
+const PERSIST_DEBOUNCE_MS = 250;
+
 export function useThreadSession() {
   const [store, setStore] = useState<ThreadStore>(loadThreadStore);
+  const storeRef = useRef(store);
+  storeRef.current = store;
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      saveThreadStore(storeRef.current);
+    }, PERSIST_DEBOUNCE_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [store]);
+
+  useEffect(() => {
+    const flushStore = () => {
+      saveThreadStore(storeRef.current);
+    };
+    window.addEventListener("beforeunload", flushStore);
+    return () => {
+      window.removeEventListener("beforeunload", flushStore);
+      flushStore();
+    };
+  }, []);
 
   const activeThread = useMemo<ThreadSession>(() => {
     return (
@@ -12,11 +36,7 @@ export function useThreadSession() {
   }, [store]);
 
   const commitStore = useCallback((updater: (prev: ThreadStore) => ThreadStore) => {
-    setStore((prev) => {
-      const next = updater(prev);
-      saveThreadStore(next);
-      return next;
-    });
+    setStore(updater);
   }, []);
 
   const selectThread = useCallback(

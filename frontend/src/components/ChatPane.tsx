@@ -21,18 +21,57 @@ export function ChatPane({
   onHitlDecision,
   onInspectResult,
 }: ChatPaneProps) {
-  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
+
+  const lastMessage = messages[messages.length - 1];
+  const lastContentLen = lastMessage?.content.length ?? 0;
+  const lastStepsLen = lastMessage?.steps?.length ?? 0;
+  const lastHasResult = Boolean(lastMessage?.result);
+  const lastHasInterrupt = Boolean(lastMessage?.interrupt);
+  const lastError = lastMessage?.errorMessage ?? "";
+
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) {
+      return;
+    }
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    stickToBottomRef.current = distanceFromBottom <= 120;
+  };
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+    const el = scrollRef.current;
+    if (!el) {
+      return;
+    }
+    stickToBottomRef.current = true;
+    el.scrollTop = el.scrollHeight;
   }, [messages.length, runState.kind]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !stickToBottomRef.current) {
+      return;
+    }
+    const rafId = window.requestAnimationFrame(() => {
+      el.scrollTop = el.scrollHeight;
+    });
+    return () => {
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [lastContentLen, lastStepsLen, lastHasResult, lastHasInterrupt, lastError]);
 
   return (
     <section
       aria-label="Conversational SQL operator"
       className="flex min-h-0 flex-col border-b border-rule bg-paper lg:border-r lg:border-b-0"
     >
-      <div className="flex-1 space-y-3 overflow-y-auto p-4">
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        className="flex-1 space-y-3 overflow-y-auto p-4"
+      >
         {messages.length === 0 ? (
           <div className="rounded-card border border-rule bg-paper-2 p-5 shadow-card">
             <div className="inline-flex items-center gap-2 font-outlier text-xs text-accent">
@@ -62,7 +101,6 @@ export function ChatPane({
             );
           })
         )}
-        <div ref={bottomRef} />
       </div>
 
       <ChatComposer

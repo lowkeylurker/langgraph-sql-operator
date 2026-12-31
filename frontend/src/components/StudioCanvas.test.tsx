@@ -38,6 +38,25 @@ describe("StudioCanvas", () => {
 
     expect(screen.getByRole("cell", { name: "DELIVERED" })).toBeInTheDocument();
 
+    fireEvent.click(screen.getByRole("tab", { name: /Chart/i }));
+    expect(onTabChange).toHaveBeenCalledWith("chart");
+
+    rerender(
+      <StudioCanvas
+        activeTab="chart"
+        onTabChange={onTabChange}
+        activeResult={{
+          columns: ["ord_st_cd", "total"],
+          rows: [{ ord_st_cd: "DELIVERED", total: 100 }],
+          rowCount: 1,
+        }}
+        activeSql={null}
+        traceSteps={[]}
+        schemaTables={SCHEMA_CATALOG}
+      />,
+    );
+    expect(screen.getByRole("img", { name: /Bar chart of total by ord_st_cd/i })).toBeInTheDocument();
+
     fireEvent.click(screen.getByRole("tab", { name: /SQL Query/i }));
     expect(onTabChange).toHaveBeenCalledWith("sql");
 

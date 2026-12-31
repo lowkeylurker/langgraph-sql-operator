@@ -34,7 +34,96 @@ p { margin: 0; text-wrap: pretty; }
 img, video { max-width: 100%; height: auto; display: block; }
 svg { display: block; }
 button, input, select, textarea { font: inherit; }
+button:not(:disabled),
+[role="button"]:not([aria-disabled="true"]),
+[role="tab"]:not([aria-disabled="true"]),
+[role="option"]:not([aria-disabled="true"]),
+a[href] {
+  cursor: pointer;
+}
+button:disabled { cursor: not-allowed; }
 .num, .figure, td.num { font-variant-numeric: tabular-nums; }
+
+@keyframes thinking-shimmer {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+
+@keyframes thinking-label-enter {
+  0% { opacity: 0; transform: translateY(4px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes thinking-icon-enter {
+  0% { opacity: 0; transform: scale(0.75); }
+  100% { opacity: 1; transform: scale(1); }
+}
+
+@keyframes thinking-step-enter {
+  0% { opacity: 0; transform: translateY(6px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+
+.thinking-step-enter {
+  animation: thinking-step-enter 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.thinking-shimmer {
+  color: var(--color-ink-2);
+  animation: thinking-shimmer 1.6s ease-in-out infinite;
+}
+
+.thinking-label-enter {
+  display: inline-block;
+  animation: thinking-label-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.thinking-icon-enter {
+  animation: thinking-icon-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes chart-bar-enter {
+  0% { opacity: 0; transform: scaleY(0); }
+  100% { opacity: 1; transform: scaleY(1); }
+}
+
+@keyframes chart-line-draw {
+  0% { stroke-dashoffset: 1; opacity: 0.4; }
+  100% { stroke-dashoffset: 0; opacity: 1; }
+}
+
+@keyframes chart-point-enter {
+  0% { opacity: 0; transform: scale(0.4); }
+  100% { opacity: 1; transform: scale(1); }
+}
+
+.chart-bar-enter {
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  animation: chart-bar-enter 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.chart-line-enter {
+  stroke-dasharray: 1;
+  animation: chart-line-draw 520ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.chart-point-enter {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: chart-point-enter 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes popover-enter {
+  0% { opacity: 0; transform: translateY(-4px) scale(0.98); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.popover-enter {
+  transform-origin: top center;
+  animation: popover-enter 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *:not(.keep-motion), *:not(.keep-motion)::before, *:not(.keep-motion)::after {
     animation-duration: 0.01ms !important;
