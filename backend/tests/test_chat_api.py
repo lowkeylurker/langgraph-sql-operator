@@ -1,7 +1,7 @@
 import asyncio
 import json
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -9,8 +9,8 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage
-from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
+from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from langchain_core.runnables import RunnableLambda
 
 import app.agent.runtime as runtime_module
@@ -53,6 +53,71 @@ def _parse_sse_events(body_text: str) -> list[dict[str, Any]]:
             if raw:
                 events.append(json.loads(raw))
     return events
+
+
+class StreamingScriptedChatModel(BaseChatModel):
+    route_fn: Callable[[list[BaseMessage]], RouteDecision]
+    chunks: list[str]
+
+    @property
+    def _llm_type(self) -> str:
+        return "streaming-scripted-chat"
+
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        return ChatResult(
+            generations=[ChatGeneration(message=AIMessage(content="".join(self.chunks)))]
+        )
+
+    def _stream(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ) -> Iterator[ChatGenerationChunk]:
+        for piece in self.chunks:
+            yield ChatGenerationChunk(message=AIMessageChunk(content=piece))
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> "StreamingScriptedChatModel":
+        return self
+
+    def with_structured_output(self, schema: Any, **kwargs: Any) -> Any:
+        return RunnableLambda(lambda msgs: self.route_fn(msgs))
+
+
+def test_chat_stream_emits_incremental_answer_deltas_without_duplication(tmp_path: Path):
+    db_path = tmp_path / "business.db"
+    cp_path = tmp_path / "checkpoints.db"
+    seed_database(db_path)
+
+    llm = StreamingScriptedChatModel(
+        route_fn=lambda _: RouteDecision(intent="chitchat_or_out_of_scope", reason="Greeting."),
+        chunks=["Hello ", "from ", "QueryGuard!"],
+    )
+    settings = Settings(
+        _env_file=None,
+        google_api_key="test-key",
+        database_path=str(db_path),
+        checkpoint_database_path=str(cp_path),
+    )
+
+    with TestClient(create_app(settings=settings, llm=llm)) as client:
+        response = client.post(
+            "/api/chat/stream",
+            json={"thread_id": "thr_stream_tokens", "message": "Hi there"},
+        )
+
+    assert response.status_code == 200
+    events = _parse_sse_events(response.text)
+    deltas = [e["delta"] for e in events if e["type"] == "answer_delta"]
+    assert deltas == ["Hello ", "from ", "QueryGuard!"]
+    assert "".join(deltas) == "Hello from QueryGuard!"
 
 
 def test_chat_stream_emits_sse_error_when_api_key_missing(tmp_path: Path):
@@ -153,6 +218,26 @@ def test_chat_stream_streams_read_sql_events_and_persists_thread(tmp_path: Path)
         result_evt = next(e for e in events if e["type"] == "sql_result")
         assert result_evt["result"]["rowCount"] == 2
         assert result_evt["result"]["columns"] == ["cust_id", "full_name"]
+
+        router_steps = [
+            e["step"]
+            for e in events
+            if e["type"] == "thinking_step" and e["step"]["node"] == "intent_router"
+        ]
+        assert len(router_steps) == 2
+        assert router_steps[0]["status"] == "running"
+        assert router_steps[1]["status"] == "done"
+        assert router_steps[0]["id"] == router_steps[1]["id"]
+
+        read_steps = [
+            e["step"]
+            for e in events
+            if e["type"] == "thinking_step" and e["step"]["node"] == "execute_read_sql"
+        ]
+        assert len(read_steps) == 2
+        assert read_steps[0]["status"] == "running"
+        assert read_steps[1]["status"] == "done"
+        assert read_steps[0]["id"] == read_steps[1]["id"]
 
         snap_resp = client.get("/api/threads/thr_read")
         assert snap_resp.status_code == 200
@@ -747,8 +832,9 @@ def test_stream_reports_accurate_attempts_and_error_steps_for_tool_failures(tmp_
         events = _parse_sse_events(resp.text)
 
         steps = [e["step"] for e in events if e["type"] == "thinking_step"]
-        list_steps = [s for s in steps if s["node"] == "list_tables"]
-        schema_steps = [s for s in steps if s["node"] == "get_table_schema"]
+        final_by_id = {s["id"]: s for s in steps}
+        list_steps = [s for s in final_by_id.values() if s["node"] == "list_tables"]
+        schema_steps = [s for s in final_by_id.values() if s["node"] == "get_table_schema"]
         assert list_steps and all(s["status"] in ("warn", "error") for s in list_steps)
         assert schema_steps and all(s["status"] in ("warn", "error") for s in schema_steps)
 

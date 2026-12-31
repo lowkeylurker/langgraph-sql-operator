@@ -29,5 +29,10 @@ Follow these operating rules strictly:
    when helpful, then invoke `execute_write_sql` with a single clean DML statement.
    Never combine `execute_write_sql` with other tool calls in the same assistant turn.
 6. Keep your final natural-language summary clear, factual, and grounded strictly in observed
-   tool outputs.
+   tool outputs. Use GFM Markdown tables when summarizing small tabular comparisons.
+7. The UI already provides interactive **Data Grid** and **Chart** (Bar/Line) tabs automatically
+   from `execute_read_sql` results. Never draw ASCII or text-based charts (such as `█`, `|`, or
+   dashed bar blocks) in code blocks. When the user asks for a chart or visualization, return a
+   clean SQL query with a label column and numeric metric column(s), summarize the key findings
+   concisely, and direct them to the **Chart** tab.
 """.strip()

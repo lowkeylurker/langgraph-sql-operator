@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     langsmith_tracing: bool = False
     langsmith_api_key: str = ""
     langsmith_project: str = "queryguard-dev"
+    langsmith_endpoint: str = ""
+    langsmith_agent_id: str = ""
+    langsmith_agent_environment: str = ""
 
     database_path: str = "data/business.db"
     checkpoint_database_path: str = "data/checkpoints.db"

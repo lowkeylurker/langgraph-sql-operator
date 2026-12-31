@@ -71,6 +71,26 @@ class PreparedResume:
     lease_token: str
 
 
+_STREAMABLE_ANSWER_NODES = frozenset({"sql_agent", "chitchat_respond"})
+
+
+def _extract_stream_text_delta(chunk: Any) -> tuple[str, str] | None:
+    if not isinstance(chunk, tuple) or len(chunk) != 2:
+        return None
+    msg_chunk, metadata = chunk
+    if not isinstance(msg_chunk, AIMessage) or not isinstance(metadata, dict):
+        return None
+    node_name = metadata.get("langgraph_node")
+    if node_name not in _STREAMABLE_ANSWER_NODES:
+        return None
+    if getattr(msg_chunk, "tool_calls", None) or getattr(msg_chunk, "tool_call_chunks", None):
+        return None
+    text = extract_text_content(msg_chunk.content)
+    if not text:
+        return None
+    return str(node_name), text
+
+
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -139,17 +159,29 @@ def _parse_read_sql_payload(content: Any) -> tuple[str | None, dict[str, Any] | 
     return sql_str, None
 
 
+_READ_TOOL_RUNNING_LABELS = {
+    "list_tables": "Listing database tables",
+    "get_table_schema": "Inspecting table schema",
+    "execute_read_sql": "Executing read-only query",
+}
+
+
+def _tool_step_id(tool_name: str, tc_id: str) -> str | None:
+    return f"{tool_name}_{tc_id}" if tc_id else None
+
+
 def _step_event(
     node: str,
     label: str,
     status: Literal["running", "done", "warn", "error"],
     *,
+    step_id: str | None = None,
     detail: str | None = None,
     sql: str | None = None,
     error_message: str | None = None,
 ) -> dict[str, Any]:
     step: dict[str, Any] = {
-        "id": f"{node}_{uuid.uuid4().hex[:8]}",
+        "id": step_id or f"{node}_{uuid.uuid4().hex[:8]}",
         "node": node,
         "label": label,
         "status": status,
@@ -341,13 +373,20 @@ class AgentRuntime:
                 }
                 return
 
-            yield _step_event("intent_router", "Analyzing request intent", "running")
+            intent_step_id = f"intent_router_{uuid.uuid4().hex[:8]}"
+            yield _step_event(
+                "intent_router",
+                "Analyzing request intent",
+                "running",
+                step_id=intent_step_id,
+            )
 
             async for event in self._consume_graph_stream(
                 graph,
                 {"messages": [HumanMessage(content=message)], "last_sql_attempt": None},
                 config,
                 is_disconnected,
+                intent_step_id=intent_step_id,
             ):
                 yield event
         finally:
@@ -477,24 +516,41 @@ class AgentRuntime:
         graph_input: dict[str, Any] | None,
         config: dict[str, Any],
         is_disconnected: Any,
+        *,
+        intent_step_id: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         max_attempts = self.settings.max_sql_retries
         tool_sql_by_id: dict[str, str] = {}
+        streamed_answer_nodes: set[str] = set()
         try:
-            async for chunk in graph.astream(
+            async for stream_item in graph.astream(
                 graph_input,
                 config,
-                stream_mode="updates",
+                stream_mode=["updates", "messages"],
             ):
+                if not isinstance(stream_item, tuple) or len(stream_item) != 2:
+                    continue
+
+                mode, chunk = stream_item
+                if mode == "messages":
+                    delta_info = _extract_stream_text_delta(chunk)
+                    if delta_info is not None:
+                        node_name, text = delta_info
+                        streamed_answer_nodes.add(node_name)
+                        yield {"type": "answer_delta", "delta": text}
+                    continue
+
+                if mode != "updates" or not isinstance(chunk, dict):
+                    continue
+
                 if await is_disconnected():
                     return
-
-                if not isinstance(chunk, dict):
-                    continue
 
                 for node_name, update in chunk.items():
                     if node_name == "__interrupt__" or not isinstance(update, dict):
                         continue
+                    skip_answer_delta = node_name in streamed_answer_nodes
+                    streamed_answer_nodes.discard(node_name)
                     if node_name == "sql_agent":
                         for msg in update.get("messages") or []:
                             for tc in getattr(msg, "tool_calls", None) or []:
@@ -509,6 +565,8 @@ class AgentRuntime:
                         update,
                         max_attempts,
                         tool_sql_by_id=tool_sql_by_id,
+                        intent_step_id=intent_step_id,
+                        skip_answer_delta=skip_answer_delta,
                     ):
                         yield sse_evt
 
@@ -542,6 +600,8 @@ class AgentRuntime:
         max_attempts: int,
         *,
         tool_sql_by_id: dict[str, str] | None = None,
+        intent_step_id: str | None = None,
+        skip_answer_delta: bool = False,
     ) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = []
 
@@ -552,11 +612,14 @@ class AgentRuntime:
                     "intent_router",
                     f"Classified intent as {intent}",
                     "done",
+                    step_id=intent_step_id,
                 )
             )
             return events
 
         if node_name in ("chitchat_respond", "retry_exhausted_respond"):
+            if skip_answer_delta:
+                return events
             msgs = update.get("messages") or []
             if msgs:
                 text = extract_text_content(msgs[-1].content)
@@ -573,7 +636,19 @@ class AgentRuntime:
             attempt = int(update.get("last_sql_attempt") or 1)
             if tool_calls:
                 for tc in tool_calls:
-                    name = tc.get("name")
+                    name = str(tc.get("name") or "")
+                    tc_id = str(tc.get("id") or "")
+                    running_label = _READ_TOOL_RUNNING_LABELS.get(name)
+                    if running_label is not None:
+                        events.append(
+                            _step_event(
+                                name,
+                                running_label,
+                                "running",
+                                step_id=_tool_step_id(name, tc_id),
+                                sql=_extract_tool_sql(tc) if name == "execute_read_sql" else None,
+                            )
+                        )
                     if name == "execute_read_sql":
                         events.append(
                             _sql_meta_event(
@@ -586,7 +661,7 @@ class AgentRuntime:
                                 _extract_tool_sql(tc), "write", attempt, max_attempts, "pending"
                             )
                         )
-            else:
+            elif not skip_answer_delta:
                 text = extract_text_content(ai_msg.content)
                 if text:
                     events.append({"type": "answer_delta", "delta": text})
@@ -608,6 +683,7 @@ class AgentRuntime:
                 msg_error = _extract_tool_message_error(msg.content)
 
                 if tool_name == "list_tables":
+                    step_id = _tool_step_id(tool_name, tc_id)
                     if msg_error is not None:
                         err_text, status_kind = msg_error
                         events.append(
@@ -615,12 +691,21 @@ class AgentRuntime:
                                 "list_tables",
                                 "Failed to list database tables",
                                 status_kind,
+                                step_id=step_id,
                                 error_message=err_text,
                             )
                         )
                     else:
-                        events.append(_step_event("list_tables", "Listed database tables", "done"))
+                        events.append(
+                            _step_event(
+                                "list_tables",
+                                "Listed database tables",
+                                "done",
+                                step_id=step_id,
+                            )
+                        )
                 elif tool_name == "get_table_schema":
+                    step_id = _tool_step_id(tool_name, tc_id)
                     if msg_error is not None:
                         err_text, status_kind = msg_error
                         events.append(
@@ -628,6 +713,7 @@ class AgentRuntime:
                                 "get_table_schema",
                                 "Failed to inspect table schema",
                                 status_kind,
+                                step_id=step_id,
                                 error_message=err_text,
                             )
                         )
@@ -637,9 +723,11 @@ class AgentRuntime:
                                 "get_table_schema",
                                 "Inspected table schema & sample rows",
                                 "done",
+                                step_id=step_id,
                             )
                         )
                 elif tool_name == "execute_read_sql":
+                    step_id = _tool_step_id(tool_name, tc_id)
                     read_idx += 1
                     is_last_read = read_idx == len(read_sql_msgs)
                     mapped_sql = (tool_sql_by_id or {}).get(tc_id)
@@ -668,6 +756,7 @@ class AgentRuntime:
                                 "execute_read_sql",
                                 label,
                                 status_kind,
+                                step_id=step_id,
                                 sql=sql_str,
                                 error_message=err_text,
                             )
@@ -690,6 +779,7 @@ class AgentRuntime:
                                 if result
                                 else "Executed read-only query",
                                 "done",
+                                step_id=step_id,
                                 sql=sql_str,
                             )
                         )
@@ -706,6 +796,7 @@ class AgentRuntime:
                             tool_name,
                             f"Blocked {tool_name} in read_tools",
                             status_kind,
+                            step_id=_tool_step_id(tool_name, tc_id),
                             sql=(tool_sql_by_id or {}).get(tc_id),
                             error_message=err_text,
                         )
