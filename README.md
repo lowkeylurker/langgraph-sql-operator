@@ -15,6 +15,7 @@ See [PRD.md](./PRD.md) for product requirements, [DESIGN.md](./DESIGN.md) for th
    ```bash
    cp .env.example .env
    ```
+   Optional LangSmith tracing supports either `LANGSMITH_PROJECT` **or** agent address (`LANGSMITH_AGENT_ID` + `LANGSMITH_AGENT_ENVIRONMENT`), plus `LANGSMITH_ENDPOINT` for regional/self-hosted instances. (The backend keeps project and agent address mutually exclusive in `os.environ` to satisfy LangSmith SDK rules.)
 
 2. Install backend and frontend dependencies and initialize the mock SQLite database (`data/business.db` must be seeded before running `/api/schema` or live queries):
    ```bash

@@ -15,10 +15,10 @@ QueryGuard is an autonomous **Text-to-SQL & Database Action Agent** built with *
   - Backend (`backend/`):
     - Core & lifecycle: `uv` project pinned to Python `3.12`, `pydantic-settings` config (`app/core/config.py` with `database_path`, `checkpoint_database_path`, `max_sql_retries`), LangSmith SDK env propagation (`app/core/observability.py` -> `configure_langsmith()`), and FastAPI app factory (`app/main.py`) with CORS and `AsyncSqliteSaver` lifespan (`data/checkpoints.db`).
     - SQLite data layer (`app/db/`): read-only/read-write connections (`connection.py`), schema inspection (`schema.py`), idempotent seed CLI (`seed.py` -> `data/business.db`), SQL guardrails (`guardrails.py`), and read/write executors (`executor.py`).
-    - LangGraph agent (`app/agent/`): `AgentState` & `RouteDecision` (`state.py`), router/SQL prompts (`prompts.py`), 4 decoupled DB tools (`tools.py`: `list_tables`, `get_table_schema`, `execute_read_sql`, `execute_write_sql`), graph nodes & conditional routing with `max_retries = 3` reflection cap (`nodes.py`), compiled `StateGraph` with `interrupt_before=["write_tools"]` HITL gate (`graph.py`), and `AgentRuntime` SSE streaming, resume validation, and thread snapshot inspection (`runtime.py`).
+    - LangGraph agent (`app/agent/`): `AgentState`, `RouteDecision`, `EditReviewDecision` (`state.py`), router/SQL/edit-review prompts (`prompts.py`), 4 decoupled DB tools (`tools.py`: `list_tables`, `get_table_schema`, `execute_read_sql`, `execute_write_sql`), graph nodes & conditional routing with `max_retries = 3` reflection cap (`nodes.py`), compiled `StateGraph` with `interrupt_before=["write_tools"]` HITL gate (`graph.py`), and `AgentRuntime` dual-mode SSE streaming (`stream_mode=["updates", "messages"]` for answer-only token streaming plus `running -> done` step IDs), edited-SQL business-rule review (`review_edited_write`), resume validation, and thread snapshot inspection (`runtime.py`).
     - HTTP & SSE API (`app/api/`): `GET /api/health` (`health.py`), `GET /api/schema` (`schema.py`), and `POST /api/chat/stream`, `POST /api/chat/resume`, `GET /api/threads/{thread_id}` (`chat.py`).
     - Dependencies & checks: `langgraph`, `langchain-google-genai`, `langgraph-checkpoint-sqlite`, `aiosqlite`, `sse-starlette`, Ruff + Pytest suite.
-  - Frontend (`frontend/`): `yarn` + Vite 6 + React 19 + TypeScript 5.7 (strict) + Tailwind CSS v4 (`@tailwindcss/vite`) with locked Emerald Studio OKLCH tokens (`src/tokens.css`, `src/base.css`, `src/index.css`, Light/Dark `[data-mode="dark"]`), ESLint 9 flat config, `@tanstack/react-query`, `axios`, `@microsoft/fetch-event-source`, `react-router-dom`, `lucide-react`, `react-markdown`, `remark-gfm`, `cnfast`, Vitest + Testing Library suite (`yarn test`), `/api` dev proxy to `:8000`, typed `AgentTransport` (`demo` + `live` SSE), and Split 2-Column SQL Studio UI (`StudioHeader`, `ChatPane`, `ThinkingSteps`, `ApprovalCard`, `StudioCanvas`).
+  - Frontend (`frontend/`): `yarn` + Vite 6 + React 19 + TypeScript 5.7 (strict) + Tailwind CSS v4 (`@tailwindcss/vite`) with locked Emerald Studio OKLCH tokens (`src/tokens.css`, `src/base.css`, `src/index.css`, Light/Dark `[data-mode="dark"]`), ESLint 9 flat config, `@tanstack/react-query`, `axios`, `@microsoft/fetch-event-source`, `react-router-dom`, `lucide-react`, `react-markdown`, `remark-gfm`, `cnfast`, Vitest + Testing Library suite (`yarn test`), `/api` dev proxy to `:8000`, typed `AgentTransport` (`demo` + `live` SSE), custom accessible UI primitives (`components/ui/Select.tsx`, `components/ui/Disclosure.tsx`), resizable Split 2-Column SQL Studio UI (`useSplitPane`, `StudioHeader`, `ChatPane`, `ThinkingSteps`, `ApprovalCard`, `StudioCanvas`, `SqlChartView`), and debounced `localStorage` thread persistence (`useThreadSession`).
 - **Live runtime prerequisites:**
   - Run `make seed` to create `data/business.db` before querying `/api/schema` or running live SQL tasks, and set `GOOGLE_API_KEY` (plus optional `LANGSMITH_*` keys) in root `.env` to enable live Gemini turns.
 
@@ -83,8 +83,8 @@ langgraph-sql-operator/
         ├── vite-env.d.ts           # Vite client types (required for strict CSS imports)
         ├── test/setup.ts           # Vitest + Testing Library jsdom setup
         ├── lib/                    # Typed API/SSE client, schema catalog, storage, and AgentTransport (demo + live)
-        ├── hooks/                  # useThemeMode, useThreadSession, useAgentStream
-        ├── components/             # StudioHeader, ChatPane, ThinkingSteps, ApprovalCard, StudioCanvas, DataGrid/SQL/Trace/Schema
+        ├── hooks/                  # useThemeMode, useThreadSession, useAgentStream, useSplitPane
+        ├── components/             # StudioHeader, ChatPane, ThinkingSteps, ApprovalCard, StudioCanvas, DataGrid/Chart/SQL/Trace/Schema, ui/{Select,Disclosure}
         └── App.tsx
 ```
 
@@ -137,11 +137,11 @@ All future features must preserve these non-negotiable rules from `PRD.md`:
    - Catch SQLite errors from `execute_read_sql`, return the error traceback as a `ToolMessage`, and cap retries at **`max_retries = 3`** per user turn before terminating gracefully.
 5. **HITL governance (FR-09, FR-10):**
    - LangGraph execution MUST pause (`interrupt_before`) before executing `execute_write_sql`.
-   - UI/API must support **Approve**, **Reject** (inject rejection into state; DB untouched), and **Edit & Approve** (run user-edited SQL safely).
+   - UI/API must support **Approve**, **Reject** (inject rejection into state; DB untouched), and **Edit & Approve** (run `validate_write_sql()` guardrails, then `review_edited_write` via `EditReviewDecision` to compare against the user request and business rules — re-interrupting with the reviewer's `reason` if confirmation is needed before execution).
 6. **Observability & persistence (FR-11..FR-13, NFR-01, NFR-03):**
-   - Stream intermediate graph node transitions over SSE (`TTFE <= 1.5s`).
+   - Stream intermediate graph node transitions over SSE (`TTFE <= 1.5s`), streaming text tokens only for final answers (`stream_mode=["updates", "messages"]`).
    - Persist graph state and conversation history by `thread_id`.
-   - Note for LangSmith: `Settings` reads `LANGSMITH_*` onto Python attributes, while the `langsmith` SDK reads `os.environ` directly — `configure_langsmith()` (`app/core/observability.py`, called in `create_app()` lifespan) propagates enabled LangSmith settings into `os.environ`.
+   - Note for LangSmith: `Settings` reads `LANGSMITH_*` onto Python attributes, while the `langsmith` SDK reads `os.environ` directly — `configure_langsmith()` (`app/core/observability.py`, called in `create_app()` lifespan) propagates enabled LangSmith settings into `os.environ` (including optional `LANGSMITH_ENDPOINT`, and keeping `LANGSMITH_PROJECT` mutually exclusive with `LANGSMITH_AGENT_ID`/`LANGSMITH_AGENT_ENVIRONMENT` to avoid `EnvAddressError`).
 7. **Mock DB schema (`business.db`):**
    - `customers(cust_id, full_name, email, city, tier_level, created_at)`
    - `products(prod_id, prod_name, category, unit_price, stock_qty)`
