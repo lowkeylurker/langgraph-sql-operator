@@ -12,7 +12,7 @@ export function GraphTraceView({ steps }: GraphTraceViewProps) {
         <GitBranch className="h-6 w-6 text-muted" aria-hidden="true" />
         <p className="mt-2 font-medium text-ink-2">No graph trace recorded</p>
         <p className="mt-1 max-w-sm text-sm text-muted">
-          LangGraph node transitions, reflection retries, and HITL interrupts appear here in real
+          LangGraph node transitions, reflection retries, and approval checkpoints appear here in real
           time.
         </p>
       </div>

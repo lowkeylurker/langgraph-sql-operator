@@ -205,4 +205,74 @@ describe("useAgentStream", () => {
     expect(assistantMsg.steps).toHaveLength(2);
     expect(assistantMsg.steps?.[0].status).toBe("done");
   });
+
+  it("clears hitlOutcome when edit_approve triggers a follow-up HITL interrupt", async () => {
+    const firstInterrupt = {
+      interruptId: "call_write_1",
+      toolName: "execute_write_sql" as const,
+      sql: "UPDATE orders SET ord_st_cd = 'CANCELLED' WHERE ord_id = 102;",
+      summary: "Review and approve this database write operation before execution.",
+    };
+    const reInterrupt = {
+      interruptId: "call_write_1",
+      toolName: "execute_write_sql" as const,
+      sql: "UPDATE orders SET ord_st_cd = 'CANCELLED';",
+      summary: "Edited SQL omits WHERE clause and updates every order.",
+    };
+    const initial: ThreadSession = {
+      ...createNewThread(),
+      pendingInterrupt: firstInterrupt,
+      messages: [
+        {
+          id: "ast_1",
+          role: "assistant",
+          content: "",
+          createdAt: 1000,
+          interrupt: firstInterrupt,
+        },
+      ],
+    };
+    const { getCurrent, updateThread } = makeUpdater(initial);
+    const transport: AgentTransport = {
+      mode: "live",
+      streamTurn: vi.fn(),
+      resumeInterrupt: vi.fn(async ({ onEvent }) => {
+        onEvent({
+          type: "thinking_step",
+          step: {
+            id: "review_1",
+            node: "review_edited_write",
+            label: "Edited SQL requires re-confirmation",
+            status: "warn",
+            detail: reInterrupt.summary,
+            timestamp: 1100,
+          },
+        });
+        onEvent({ type: "hitl_interrupt", interrupt: reInterrupt });
+      }),
+      getSchemaCatalog: vi.fn().mockResolvedValue([]),
+    };
+
+    const { result } = renderHook(() =>
+      useAgentStream({
+        activeThread: initial,
+        transport,
+        updateThread,
+      }),
+    );
+
+    await act(async () => {
+      await result.current.resolveInterrupt(firstInterrupt.interruptId, {
+        action: "edit_approve",
+        editedSql: reInterrupt.sql,
+      });
+    });
+
+    expect(result.current.runState.kind).toBe("awaiting_approval");
+    const updated = getCurrent();
+    expect(updated.messages).toHaveLength(2);
+    expect(updated.messages[0].hitlOutcome).toBe("edited");
+    expect(updated.messages[1].interrupt).toEqual(reInterrupt);
+    expect(updated.messages[1].hitlOutcome).toBeUndefined();
+  });
 });

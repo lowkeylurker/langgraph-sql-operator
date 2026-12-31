@@ -22,13 +22,13 @@ const DEMO_PROMPTS: QuickPrompt[] = [
   },
   {
     id: "tc03",
-    label: "TC-03 · HITL Cancel #102",
+    label: "TC-03 · Cancel Order #102",
     prompt:
       "Customer Nguyen Van A requested to cancel order #102. Update its status to CANCELLED.",
   },
   {
     id: "tc04",
-    label: "TC-04 · HITL Delete Cust #5",
+    label: "TC-04 · Delete Cust #5",
     prompt: "Delete all order records belonging to customer ID 5.",
   },
 ];
@@ -87,7 +87,7 @@ export function ChatComposer({
 
       {isAwaitingApproval && (
         <p className="rounded-control bg-warn-soft px-2.5 py-1.5 text-xs text-warn">
-          Execution paused at HITL gate. Approve, edit, or reject the pending SQL above to continue.
+          Execution paused for approval. Approve, edit, or reject the pending SQL above to continue.
         </p>
       )}
 

@@ -29,7 +29,7 @@ export function ApprovalCard({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="inline-flex items-center gap-2 font-medium text-warn">
           <ShieldAlert className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>HITL Approval Gate</span>
+          <span>Approval Required</span>
         </div>
         <span className="rounded-pill border border-rule bg-paper px-2 py-0.5 font-outlier text-xs text-ink-2">
           {interrupt.toolName}

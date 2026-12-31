@@ -42,7 +42,7 @@ export function SqlCodeView({ sqlMeta }: SqlCodeViewProps) {
                 : "border-rule bg-accent-soft text-accent"
             }`}
           >
-            {sqlMeta.kind === "write" ? "Write · HITL" : "Read-only"}
+            {sqlMeta.kind === "write" ? "Write · Approval" : "Read-only"}
           </span>
           <span className="font-outlier text-xs text-muted">
             Attempt {sqlMeta.attempt}/{sqlMeta.maxAttempts}

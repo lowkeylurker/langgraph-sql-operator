@@ -134,7 +134,9 @@ export function useAgentStream({
             updatedAt: Date.now(),
             pendingInterrupt: event.interrupt,
             messages: prev.messages.map((msg) =>
-              msg.id === assistantMsgId ? { ...msg, interrupt: event.interrupt } : msg,
+              msg.id === assistantMsgId
+                ? { ...msg, interrupt: event.interrupt, hitlOutcome: undefined }
+                : msg,
             ),
           }));
           setRunState({ kind: "awaiting_approval", interrupt: event.interrupt });

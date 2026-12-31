@@ -45,7 +45,7 @@ export function StudioHeader({
               business.db · 4 tables
             </span>
           </div>
-          <p className="text-xs text-muted">Autonomous Text-to-SQL &amp; HITL Studio</p>
+          <p className="text-xs text-muted">Autonomous Text-to-SQL &amp; Safe Operations Studio</p>
         </div>
       </div>
 

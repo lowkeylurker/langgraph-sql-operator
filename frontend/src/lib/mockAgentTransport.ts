@@ -379,7 +379,7 @@ export function createMockAgentTransport(options: MockOptions = {}): AgentTransp
         node: "execute_write_sql",
         label:
           decision.action === "edit_approve"
-            ? "Executed operator-edited SQL statement after HITL approval"
+            ? "Executed operator-edited SQL statement after approval"
             : "Executed approved SQL write statement",
         status: "done",
         sql: finalSql,
